@@ -24,3 +24,14 @@ GUJIA0407/SDK_PYTHON/*.zip
 
 # 本地厂商 SDK 原始包（1GB+，不入库；工程已包含所需 SDK 文件）
 00040701/
+
+# 旧 exe 备份 / 便携打包输出（单文件几十 MB，且 zip 超过 GitHub 100MB 限制）
+**/_old_exe_backup/
+GUJIA/SDK_PYTHON/骨架标定摇操软件/
+GUJIA0407/SDK_PYTHON/骨架标定摇操软件/
+*.zip
+
+# 本地历史备份、配置备份与本地工具
+history-backup-*/
+*.bak_*
+.claude/

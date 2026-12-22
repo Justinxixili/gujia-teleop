@@ -10,20 +10,23 @@ import sys
 
 
 def _ensure_std_streams():
-    """windowed 模式下 stdout/stderr 可能为 None，这里恢复到继承的管道/句柄。"""
-    if sys.stdout is None:
+    """把 stdout/stderr 统一成 UTF-8。
+
+    windowed 模式下流可能为 None，也可能按系统代码页（中文 Windows 是 GBK）创建。
+    前端按 UTF-8 读取子进程输出，编码不一致会导致中文乱码；
+    打印 emoji（如 ✅）还会抛 UnicodeEncodeError 把控制进程打挂。
+    """
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        stream = getattr(sys, name)
+        if stream is None:
+            try:
+                stream = open(fd, "w", encoding="utf-8", errors="replace",
+                              buffering=1, closefd=False)
+                setattr(sys, name, stream)
+            except Exception:
+                continue
         try:
-            sys.stdout = open(1, "w", encoding="utf-8", errors="replace", buffering=1, closefd=False)
-        except Exception:
-            pass
-    if sys.stderr is None:
-        try:
-            sys.stderr = open(2, "w", encoding="utf-8", errors="replace", buffering=1, closefd=False)
-        except Exception:
-            pass
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(line_buffering=True)
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
         except Exception:
             pass
 
@@ -38,7 +41,17 @@ def _setup_source_path():
             sys.path.insert(0, path)
 
 
+def _apply_language_arg():
+    """支持 --lang en / --lang=zh，覆盖前端界面语言。"""
+    for index, arg in enumerate(sys.argv):
+        if arg == "--lang" and index + 1 < len(sys.argv):
+            os.environ["GUJIAYAOCAO_LANG"] = sys.argv[index + 1]
+        elif arg.startswith("--lang="):
+            os.environ["GUJIAYAOCAO_LANG"] = arg.split("=", 1)[1]
+
+
 def main():
+    _apply_language_arg()
     if "--pack-probe" in sys.argv:
         _ensure_std_streams()
         print("PROBE-OK", flush=True)

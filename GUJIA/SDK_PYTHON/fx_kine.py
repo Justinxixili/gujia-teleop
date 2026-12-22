@@ -9,21 +9,6 @@ from typing import List
 current_file_path = os.path.abspath(__file__)
 current_path = os.path.dirname(current_file_path)
 
-
-def _lib_path(filename):
-    """在脚本目录、exe 目录和 PyInstaller 解包目录中查找动态库。"""
-    candidates = [
-        current_path,
-        os.path.dirname(os.path.abspath(sys.executable)),
-        getattr(sys, "_MEIPASS", ""),
-    ]
-    for folder in candidates:
-        if folder:
-            path = os.path.join(folder, filename)
-            if os.path.exists(path):
-                return path
-    return os.path.join(current_path, filename)
-
 logging.basicConfig(format='%(message)s')
 logger = logging.getLogger('debug_printer')
 # logger.setLevel(logging.INFO)
@@ -35,9 +20,9 @@ class Marvin_Kine:
         """初始化机器人控制类"""
         logger.info(f'user platform: {sys.platform}')
         if sys.platform == 'win32':
-            self.kine = ctypes.WinDLL(_lib_path('libKine.dll'))
+            self.kine = ctypes.WinDLL(os.path.join(current_path, 'libKine.dll'))
         else:
-            self.kine = ctypes.CDLL(_lib_path('libKine.so'))
+            self.kine = ctypes.CDLL(os.path.join(current_path, 'libKine.so'))
 
         self.sp = FX_InvKineSolvePara()
         self.jacobi = FX_Jacobi()
@@ -138,6 +123,9 @@ class Marvin_Kine:
         self.kine.FX_Robot_Tool_Set.argtypes = [c_int32, (c_double * 4) * 4]
         self.kine.FX_Robot_Tool_Set.restype = c_bool
 
+        self.kine.FX_Robot_UserFrame_Set.argtypes = [c_int32, (c_double * 4) * 4]
+        self.kine.FX_Robot_UserFrame_Set.restype = c_bool
+
         self.kine.FX_Robot_Kine_FK_NSP.argtypes = [c_int32,
                                                    ctypes.POINTER(ctypes.c_double * 7),
                                                    ctypes.POINTER((ctypes.c_double * 4) * 4),
@@ -203,6 +191,18 @@ class Marvin_Kine:
         ]
         self.kine.FX_Robot_Iden_LoadDyn.restype = c_int
 
+        # M20 Parameters Identification
+        if hasattr(self.kine, 'FX_Robot_Iden_LoadDyn_M20'):
+            self.kine.FX_Robot_Iden_LoadDyn_M20.argtypes = [
+                c_char_p,  # path_ini (配置文件路径)
+                c_int,  # Type (机型类型)
+                c_char_p,  # path (采集数据文件路径)
+                POINTER(c_double),  # mass (输出：质量)
+                POINTER(c_double * 3),  # mr (输出：一阶矩 mcp*3)
+                POINTER(c_double * 6)  # I (输出：惯量 i*6)
+            ]
+            self.kine.FX_Robot_Iden_LoadDyn_M20.restype = c_int
+
         self.kine.FX_Robot_PLN_MOV_Target_C.argtypes = [
         ctypes.c_int32,                     # RobotSerial
         ctypes.POINTER(ctypes.c_double),    # Start_XYZABC (6个double)
@@ -214,6 +214,25 @@ class Marvin_Kine:
         ctypes.c_void_p                     # ret_pset
         ]
         self.kine.FX_Robot_PLN_MOV_Target_C.restype = ctypes.c_bool
+
+        # Joint Torque to EE Torque Mapping
+        if hasattr(self.kine, 'FX_Robot_JntTau2EETau'):
+            self.kine.FX_Robot_JntTau2EETau.argtypes = [
+                c_int32,  # RobotSerial
+                c_double * 7,  # q (关节角度，单位：度)
+                c_double * 7,  # Joint_Torque (关节力矩，单位：N·m)
+                c_double * 6  # EE_Torque (输出：末端力矩，单位：N·m)
+            ]
+            self.kine.FX_Robot_JntTau2EETau.restype = c_bool
+
+        # EE Linear Velocity Calculation
+        if hasattr(self.kine, 'FX_Robot_CalEELinerVel'):
+            self.kine.FX_Robot_CalEELinerVel.argtypes = [
+                c_int32,  # RobotSerial
+                c_double * 7,  # joint (关节角度，单位：度)
+                c_double * 7  # angvel (各关节角速度，单位：rad/s)
+            ]
+            self.kine.FX_Robot_CalEELinerVel.restype = c_double
 
     def create_point_set(self, point_type: int = 6) -> ctypes.c_void_p:
         """创建CPointSet对象"""
@@ -323,7 +342,7 @@ class Marvin_Kine:
 
     def load_config(self, arm_type: int, config_path: str):
         ''' 使用前，请一定确认机型，导入正确的配置文件。导入机械臂配置信息
-        :param srm_type: 选择左臂还是右臂, 左臂:0, 右臂:1
+        :param arm_type: 选择左臂还是右臂, 左臂:0, 右臂:1
         :param config_path: 本地机械臂配置文件a.MvKDCfg, 可相对路径.
         • a.MvKDCfg文件中包含与运动学、动力学计算相关的双臂参数，进行计算之前需要导入机械臂配置相关文件
         • TYPE=1007，Pilot-SRS机型（双臂为MARVIN）；TYPE=1017，Pilot-CCS机型双臂为MARVIN）！
@@ -492,6 +511,49 @@ class Marvin_Kine:
             logger.error('remove tool kinematics info failed!')
             return False
 
+    def set_user_frame_kine(self, user_mat: list):
+        '''用户坐标系的设置,若需要在工件坐标系或其他自定义坐标系下进行运动学计算，在各关节参数初始化后，需要设置用户坐标系。
+        :param user_mat: list(4,4) 用户坐标系相对于机器人基座坐标系的齐次变换矩阵。
+        :return:bool
+        '''
+        if len(user_mat) != 4:
+            raise ValueError("user_mat  must be 4 rows")
+        else:
+            for i in range(len(user_mat)):
+                if len(user_mat[i]) != 4:
+                    raise ValueError("user_mat  must be 4 columns")
+        Serial = ctypes.c_int32(self.robot_tag)
+
+        TOOL = ((c_double * 4) * 4)()
+        for i in range(4):
+            for j in range(4):
+                TOOL[i][j] = user_mat[i][j]
+
+        '''set user frame'''
+        success1 = self.kine.FX_Robot_UserFrame_Set(Serial, TOOL)
+        if success1:
+            logger.info('set user frame info successful')
+            return True
+        else:
+            logger.error('set user frame info failed!')
+            return False
+
+    def remove_user_frame_kine(self):
+        '''用户坐标系的移除,恢复使用机器人基座坐标系作为运动学计算的参考坐标系
+        :return:bool
+        '''
+        Serial = ctypes.c_int32(self.robot_tag)
+        '''remove user frame '''
+        self.kine.FX_Robot_UserFrame_Rmv.argtypes = [c_int32]
+        self.kine.FX_Robot_UserFrame_Rmv.restype = c_bool
+        success1 = self.kine.FX_Robot_UserFrame_Rmv(Serial)
+        if success1:
+            logger.info('remove user frame  info successful')
+            return True
+        else:
+            logger.error('remove user frame  info failed!')
+            return False
+
     def fk(self,joints: list):
         '''关节角度正解到末端TCP位置和姿态4*4
         :param joints: list(7,1). 角度值，单位：度
@@ -562,7 +624,7 @@ class Marvin_Kine:
             return False
 
     def ik(self, structure_data):
-        '''末端位置和姿态逆解到关节值
+        '''末端位置和姿态逆解到关节值，通过结构体数据判断逆解情况：是否成功； 失败原因等。
         :param 结构体数据
             输入参数：
                 m_Input_IK_TargetTCP：末端位置姿态4x4列表，可通过正解接口获取或者指定末端的位置和旋转
@@ -645,6 +707,19 @@ class Marvin_Kine:
 
     def ik_nsp(self, sturcture_data):
         '''逆解优化：可调整方向,不能单独使用，ik得到的逆运动学解的臂角不满足当前选解需求时使用。
+            结构体可真实反馈逆解情况
+    
+        输入数据里必须检查：
+            1）m_Input_IK_TargetTCP 是否超过机器人可达，
+            2）m_Input_IK_RefJoint ， 非零位的TCP的参考关节角度不能全为0
+            3）如果需要使用零空间臂角优化，m_Input_IK_ZSPType，m_Input_IK_ZSPPara，m_Input_ZSP_Angle需要设置
+    
+        如果逆解失败，可通过以下tag分析失败原因：
+            1）m_Output_IsOutRange 为 true, 输入的位置姿态矩阵机器人不可达。
+            2）m_Output_IsDeg 为 true, 关节间有奇异，调整参考角度
+            3）m_Output_IsJntExd 为 true, 有关节超出正负限位，细查看 m_Output_JntExdTags可知具体超限关节，再调整参考角度
+
+
             输入参数：
                 m_Input_IK_TargetTCP：末端位置姿态4x4列表，可通过正解接口获取或者指定末端的位置和旋转
                 m_Input_IK_RefJoint：参考输入角度，约束构想接近参考解读，防止解出来的构型跳变。该构型的肩、肘、腕组成初始臂角平面，以肩到腕方向为Z向量，参考角第四关节不能为零
@@ -850,8 +925,8 @@ class Marvin_Kine:
         :param start_xyzabc:起始点末端的位置和姿态：xyz平移单位：mm， abc旋转单位：度。
         :param end_xyzabc:结束点末端的位置和姿态：xyz平移单位：mm， abc旋转单位：度。
         :param ref_joints:参考关节构型，也是规划文件的起始点位。
-        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为1000 mm/s
-        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为1000 mm/s^2
+        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为500 mm/s
+        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为500 mm/s^2
         :param freq_hz:设置内部规划频率(注意：基频设置为1000Hz，下发点位频率若不是基频的整数分频，则默认频率为500Hz)
         :param save_path:保存的规划文件的路径
         :return: bool
@@ -890,8 +965,8 @@ class Marvin_Kine:
         :param start_xyzabc:起始点末端的位置和姿态：xyz平移单位：mm， abc旋转单位：度。
         :param end_xyzabc:结束点末端的位置和姿态：xyz平移单位：mm， abc旋转单位：度。
         :param ref_joints:参考关节构型，也是规划文件的起始点位。
-        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为1000 mm/s
-        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为1000 mm/s^2
+        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为500 mm/s
+        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为500 mm/s^2
         :param freq_hz:设置内部规划频率(注意：基频设置为1000Hz，下发点位频率若不是基频的整数分频，则默认频率为500Hz)
         :return: 规划得到的点集列表
           特别提示:1 需要读函数返回值,如果关节超限,返回为false,并且不会保存规划的PVT文件.
@@ -945,8 +1020,8 @@ class Marvin_Kine:
 
         :param start_joints:起始点各个关节位置（单位：角度）
         :param end_joints:终点各个关节位置（单位：角度）
-        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为1000 mm/s
-        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为1000 mm/s^2
+        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为500 mm/s
+        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为500 mm/s^2
         :param freq_hz:设置内部规划频率(注意：基频设置为1000Hz，下发点位频率若不是基频的整数分频，则默认频率为500Hz)
         :param save_path:规划文件的保存路径
         :return: bool
@@ -991,8 +1066,8 @@ class Marvin_Kine:
 
                :param start_joints:起始点各个关节位置（单位：角度）
                :param end_joints:终点各个关节位置（单位：角度）
-               :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为1000 mm/s
-               :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为10000 mm/s^2
+               :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为500 mm/s
+               :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为500 mm/s^2
                :param freq_hz:设置内部规划频率(注意：基频设置为1000Hz，下发点位频率若不是基频的整数分频，则默认频率为500Hz)
                :return: 规划得到的点集列表
                特别提示:1 需要读函数返回值,如果关节超限,返回为false,并且不会保存规划的点集.
@@ -1046,8 +1121,8 @@ class Marvin_Kine:
         :param start_xyzabc: 起始点位姿 (X, Y, Z, A, B, C) 单位：mm 和 度
         :param end_xyzabc:   终点位姿 (X, Y, Z, A, B, C)
         :param ref_joints:   参考关节角 (7个关节，单位：度)
-        :param vel:          速度，单位 mm/s，范围 0.1~1000
-        :param acc:          加速度，单位 mm/s²，范围 0.1~10000
+        :param vel:          速度，单位 mm/s，范围 0.1~500
+        :param acc:          加速度，单位 mm/s²，范围 0.1~500
         :param freq_hz:      规划频率（基频1000Hz，下发频率可能被调整）
         :return: (点集列表, pset指针) 维度根据实际规划确定
         """
@@ -1102,8 +1177,8 @@ class Marvin_Kine:
         :param allow_range: 允许改变臂焦的范围
         :param zsp_type: 是否改变臂角度
         :param zsp_para: 臂角参数
-        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为1000 mm/s
-        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为10000 mm/s^2
+        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为500 mm/s
+        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为500 mm/s^2
         :param freq_hz:设置内部规划频率(注意：基频设置为1000Hz，下发点位频率若不是基频的整数分频，则默认频率为500Hz)
         :return: 成功返回True，失败返回False
         """
@@ -1148,8 +1223,8 @@ class Marvin_Kine:
         :param allow_range: 允许改变臂焦的范围
         :param zsp_type: 是否改变臂角度
         :param zsp_para: 臂角参数
-        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为1000 mm/s
-        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为10000 mm/s^2
+        :param vel:约束了输出的规划文件的速度。单位毫米/秒， 最小为0.1mm/s， 最大为500 mm/s
+        :param acc:约束了输出的规划文件的加速度。单位毫米/平方秒， 最小为0.1mm/s^2， 最大为500 mm/s^2
         :return: 成功返回True，失败返回False
         """
         serial = ctypes.c_int32(self.robot_tag)
@@ -1271,6 +1346,139 @@ class Marvin_Kine:
                 return "ret=3,配置文件被修改"
             elif ret_int==4:
                 return 'ret=4, 采集时间不够，缺少有效数据'
+
+    def identify_tool_dyn_m20(self, ipath_ini: str, robot_type: int, ipath: str):
+        '''M20 工具动力学参数辨识
+        :param ipath_ini: string, 配置文件（.ini）路径
+        :param robot_type: int . 1:CCS机型，2:SRS机型
+        :param ipath: string, 相对路径导入工具辨识轨迹数据。
+        :return:
+            辨识成功，返回一个长度为10的list:
+                        m,mcp*3,i*6
+            辨识失败，返回错误类型：
+                    ret=1, 计算错误，需重新采集数据计算；
+                    ret=2,打开采集数据文件错误，须检查采样文件；
+                    ret=3,配置文件被修改；
+                    ret=4, 采集时间不够，缺少有效数据
+
+        '''
+        if type(robot_type) != int:
+            raise ValueError("robot_type must be int type")
+
+        if not os.path.exists(ipath_ini):
+            raise ValueError(f"no {ipath_ini}, pls check!")
+
+        if not os.path.exists(ipath):
+            raise ValueError(f"no {ipath}, pls check!")
+
+        if robot_type==1:
+            print(f'CCS tool identy (M20)')
+        elif robot_type==2:
+            print(f'SRS tool identy (M20)')
+
+        ini_path_char = ctypes.c_char_p(ipath_ini.encode('utf-8'))
+        robot_type_ = c_int(robot_type)
+        iden_path = ipath.encode('utf-8')
+        path_char = ctypes.c_char_p(iden_path)
+
+        mm_ptr = pointer(c_double(0))
+        mcp_ptr = (c_double * 3)()
+        ii_ptr = (c_double * 6)()
+
+        ret_int = self.kine.FX_Robot_Iden_LoadDyn_M20(
+            ini_path_char,
+            robot_type_,
+            path_char,
+            mm_ptr,
+            mcp_ptr,
+            ii_ptr
+        )
+        if ret_int==0:
+            logger.info('Identify tool dynamics successful (M20)')
+
+            dyn_para=[]
+            m_val = mm_ptr.contents.value
+            mcp_list = [mcp_ptr[i] for i in range(3)]
+            ii_list = [ii_ptr[i] for i in range(6)]
+            'ixx iyy izz ixy ixz iyz'
+
+            dyn_para.append(m_val)
+            for i in mcp_list:
+                dyn_para.append(i)
+
+            dyn_para.append(ii_list[0])
+            dyn_para.append(ii_list[3])
+            dyn_para.append(ii_list[4])
+            dyn_para.append(ii_list[1])
+            dyn_para.append(ii_list[5])
+            dyn_para.append(ii_list[2])
+
+            logger.info(f'tool dynamics[m,mx,my,mz,ixx,ixy,ixz,iyy,iyz,izz]: {dyn_para}')
+            return dyn_para
+        else:
+            logger.error('Identify tool dynamics failed! (M20)')
+            logger.error(f'identify_tool_dyn_m20 返回错误码:{ret_int}\n ret=1, 计算错误，需重新采集数据计算\n ret=2,打开采集数据文件错误，须检查采样文件\n ret=3,配置文件被修改\n ret=4, 采集时间不够，缺少有效数据')
+            if ret_int==1:
+                return 'ret=1, 计算错误，需重新采集数据计算'
+            elif ret_int==2:
+                return 'ret=2,打开采集数据文件错误，须检查采样文件'
+            elif ret_int==3:
+                return "ret=3,配置文件被修改"
+            elif ret_int==4:
+                return 'ret=4, 采集时间不够，缺少有效数据'
+
+    def jnt_tau_to_ee_tau(self, q: list, joint_torque: list):
+        '''关节力矩映射到末端力矩
+        :param q: list(7,), 当前关节角度（单位：度）
+        :param joint_torque: list(7,), 各关节力矩（单位：N·m）
+        :return:
+            成功：末端力矩 list(6,), [Fx, Fy, Fz, Tx, Ty, Tz]（单位：N / N·m）
+            失败：False
+        '''
+        if len(q) != 7:
+            raise ValueError("q must be (7,)")
+        if len(joint_torque) != 7:
+            raise ValueError("joint_torque must be (7,)")
+
+        Serial = ctypes.c_int32(self.robot_tag)
+        q_arr = (ctypes.c_double * 7)(*q)
+        tau_arr = (ctypes.c_double * 7)(*joint_torque)
+        ee_tau_arr = (ctypes.c_double * 6)(0, 0, 0, 0, 0, 0)
+
+        if not hasattr(self.kine, 'FX_Robot_JntTau2EETau'):
+            logger.error("FX_Robot_JntTau2EETau not found in libKine, please update libKine.dll/.so")
+            return False
+        success = self.kine.FX_Robot_JntTau2EETau(Serial, q_arr, tau_arr, ee_tau_arr)
+        if not success:
+            logger.error("JntTau to EETau Error")
+            return False
+        else:
+            ee_tau = [ee_tau_arr[i] for i in range(6)]
+            logger.info(f"JntTau to EETau Success, EE_Torque:{ee_tau}")
+            return ee_tau
+
+    def cal_ee_linear_vel(self, joints: list, angvel: list):
+        '''计算末端线速度
+        :param joints: list(7,), 当前关节角度（单位：degree）
+        :param angvel: list(7,), 各关节角速度（单位：degrees/second）
+        :return:
+            末端线速度大小（millimeters/second）
+        '''
+        if len(joints) != 7:
+            raise ValueError("joints must be (7,)")
+        if len(angvel) != 7:
+            raise ValueError("angvel must be (7,)")
+
+        Serial = ctypes.c_int32(self.robot_tag)
+        joints_arr = (ctypes.c_double * 7)(*joints)
+        angvel_arr = (ctypes.c_double * 7)(*angvel)
+
+        if not hasattr(self.kine, 'FX_Robot_CalEELinerVel'):
+            logger.error("FX_Robot_CalEELinerVel not found in libKine, please update libKine.dll/.so")
+            return None
+        ee_vel = self.kine.FX_Robot_CalEELinerVel(Serial, joints_arr, angvel_arr)
+        logger.info(f"CalEE Linear Velocity: {ee_vel}")
+        return ee_vel
 
 def convert_to_8x8_matrix(flat_list):
     if len(flat_list) != 64:

@@ -8,9 +8,11 @@
 - 通过按钮触发原脚本已经支持的 s/d/ESC 控制
 - 实时显示关节对齐状态和相机拼接画面
 """
+import configparser
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -32,16 +34,420 @@ if FROZEN:
 else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CONTROL_SCRIPT = os.path.join(SCRIPT_DIR, "gujiayaocao_0817.py")
+TELEOP_CONFIG_FILE = os.path.join(SCRIPT_DIR, "teleop_config.ini")
+SERVO_CONFIG_FILE = os.path.join(SCRIPT_DIR, "servo_config.ini")
+ENCODER_RESOLUTION = 4096
+
+_STRINGS = {
+    "zh": {
+        "app.title": "骨架摇操控制台",
+        "status.not_started": "未启动",
+        "status.running": "运行中",
+        "status.starting": "启动中",
+        "status.stopping": "停止中",
+        "sidebar.brand": "骨架摇操",
+        "sidebar.settings": "设置",
+        "sidebar.dark": "深色模式",
+        "sidebar.light": "浅色模式",
+        "sidebar.settings_short": "S",
+        "sidebar.dark_short": "D",
+        "sidebar.light_short": "L",
+        "topbar.title": "骨架摇操控制台",
+        "topbar.subtitle": "机器人启动、对齐、遥操与相机监控",
+        "topbar.refresh": "刷新",
+        "topbar.directory": "目录",
+        "topbar.import_origin": "导入骨架原点",
+        "welcome.title": "准备开始",
+        "welcome.text": "配置连接参数后启动程序。对齐完成后可发送 Home 或开启遥操。",
+        "button.start": "启动程序",
+        "button.home": "回 Home",
+        "button.teleop": "开启遥操",
+        "button.stop": "退出程序",
+        "config.ip": "机器人 IP",
+        "config.port": "编码器串口",
+        "config.baud": "波特率",
+        "alignment.title": "对齐状态",
+        "alignment.no_data": "未收到对齐数据",
+        "alignment.cell": "{arm}{joint}\n起 {start}\n骨 {skeleton}",
+        "alignment.step1_done": "第一步完成：机械臂已对齐，请继续对齐骨架",
+        "alignment.step1_progress": "第一步：机械臂已对齐 {ok}/{total} 个关节",
+        "alignment.step2_progress": "第二步：骨架已对齐 {ok}/{total} 个关节",
+        "alignment.all_done": "全部关节已对齐，可以启动摇操",
+        "alignment.progress": "已对齐 {ok}/{total} 个关节；红色关节需要继续调整",
+        "camera.title": "相机采集",
+        "camera.start": "启动相机",
+        "camera.stop": "停止",
+        "camera.capture": "采集一帧",
+        "camera.swap": "交换左右腕",
+        "camera.dir": "保存目录",
+        "camera.placeholder": "Head D435 | Left D405 | Right D405",
+        "camera.role.head": "头部 D435",
+        "camera.role.left": "左腕 D405",
+        "camera.role.right": "右腕 D405",
+        "camera.status.not_started": "相机未启动",
+        "camera.status.waiting": "等待启动相机",
+        "camera.status.starting": "正在启动相机...",
+        "camera.status.running": "相机运行中",
+        "camera.status.stopped": "相机已停止",
+        "camera.status.failed": "相机启动失败",
+        "camera.status.captured": "已采集 {count} 帧",
+        "camera.info.not_connected": "{label}: 未连接",
+        "camera.missing_pillow": "缺少 Pillow，无法显示/保存相机画面: {error}",
+        "camera.failed_view": "相机启动失败\n{error}",
+        "camera.thread_stopped": "相机线程已停止，请检查 RealSense 连接",
+        "camera.no_frames": "还没有收到相机画面",
+        "camera.capture_failed": "采集保存失败: {error}",
+        "camera.swap_unavailable": "当前没有左右腕两路相机可交换",
+        "camera.no_device": "未发现 RealSense 相机",
+        "camera.assign_failed": "未能分配 RealSense 相机",
+        "camera.open_failed": "相机 {serial} 启动失败: {error}",
+        "camera.no_first_frame": "相机 {serial} 已打开，但 {timeout} ms 内没有收到彩色帧{details}",
+        "log.title": "运行日志",
+        "log.hint": "控制脚本输出与界面操作记录",
+        "log.ready": "[界面] 等待启动。可点击“启动程序”。\n",
+        "log.already_running": "[界面] 程序已在运行。\n",
+        "log.not_running": "[界面] 程序未运行。\n",
+        "log.key_not_running": "[界面] 程序未运行，按键未发送。\n",
+        "log.started": "[界面] 已启动: PID={pid}\n",
+        "log.exited": "[界面] 程序已退出，退出码: {code}\n",
+        "log.esc_sent": "[界面] 发送 ESC 退出指令。\n",
+        "log.terminate": "[界面] ESC 后仍在运行，执行进程终止。\n",
+        "log.terminate_failed": "[界面] 终止失败: {error}\n",
+        "log.key_sent": "[界面] 已发送按键: {key}\n",
+        "log.send_key_failed": "[界面] 发送按键失败: {error}\n",
+        "log.open_dir_failed": "[界面] 打开目录失败: {error}\n",
+        "log.ports_failed": "[界面] 串口列表读取失败: {error}\n",
+        "log.camera_pillow_missing": "[相机] 缺少 Pillow: {error}\n",
+        "log.camera_start_failed": "[相机] 启动失败: {error}\n",
+        "log.camera_started": "[相机] 已启动: {info}\n",
+        "log.camera_stopped": "[相机] 已停止\n",
+        "log.camera_read_failed": "[相机] 读取失败: {error}\n",
+        "log.camera_capture_saved": "[相机] 已保存采集帧: {path}\n",
+        "log.camera_capture_failed": "[相机] 采集保存失败: {error}\n",
+        "log.camera_dir_selected": "[相机] 保存目录: {path}\n",
+        "log.camera_swapped": "[相机] 已交换左右腕相机\n",
+        "msg.already_running": "程序已在运行。",
+        "msg.script_missing": "找不到控制脚本:\n{path}",
+        "msg.script_missing_notice": "启动失败：找不到控制脚本。",
+        "msg.baud_invalid": "波特率必须是数字",
+        "msg.baud_invalid_notice": "参数错误：波特率必须是数字。",
+        "msg.start_failed_notice": "启动失败: {error}",
+        "msg.key_pynput": "未能加载 pynput，无法发送控制按键",
+        "msg.key_pynput_notice": "未能加载 pynput，无法发送控制按键。",
+        "msg.not_running_notice": "程序未运行，按键未发送。",
+        "msg.terminate_failed": "终止失败: {error}",
+        "msg.send_key_failed": "发送按键失败: {error}",
+        "msg.open_dir_failed": "打开目录失败: {error}",
+        "msg.ports_failed": "串口列表读取失败: {error}",
+        "dialog.start_failed": "启动失败",
+        "dialog.param_error": "参数错误",
+        "dialog.key_failed": "按键失败",
+        "dialog.exit": "退出界面",
+        "dialog.exit_running": "控制程序仍在运行，是否先发送退出指令？",
+        "import.title": "导入骨架原点",
+        "import.running": "控制程序正在运行，请先停止后再导入。\n运行中的程序在内存里保存了零点，写入后可能被它覆盖。",
+        "import.file_title": "选择骨架原点标定文件",
+        "import.filetype_calibration": "标定结果 INI",
+        "import.filetype_all": "所有文件",
+        "import.is_servo": "选择的文件就是 servo_config.ini 本身。\n请选择标定程序“导出结果”生成的原点文件。",
+        "import.read_failed": "读取文件失败：{error}",
+        "import.no_data": "文件里没有找到可用的原点数据。\n需要标定程序“导出结果”生成的文件（形如 [4] 下有一行 zero_offset_raw = 1234）。",
+        "import.config_missing": "找不到配置文件：\n{path}",
+        "import.confirm": "将把 {count} 个编码器的 zero_offset_raw 写入：\n{path}\n（ID：{ids}）\n\n只改 zero_offset_raw，direction 和 [encoder_map] 不动；原文件会先备份。\n导入后需要重新启动控制程序才生效。是否继续？",
+        "import.write_failed": "写入失败：{error}",
+        "import.detail": "已导入 {total} 个原点，{changed} 个数值有变化",
+        "import.detail_appended": "，新增 {count} 个 [ID] 段落",
+        "import.notice": "{detail}，请重新启动控制程序生效。",
+        "import.done_title": "导入完成",
+        "import.done": "{detail}。\n\nservo_config.ini 已更新，原文件备份为：\n{backup}\n重新启动控制程序后生效。",
+        "import.id_separator": "、",
+        "log.import_read_failed": "[导入原点] 读取失败: {error}\n",
+        "log.import_write_failed": "[导入原点] 写入失败: {error}\n",
+        "log.import_detail": "[导入原点] {detail} | 来源: {source} | 备份: {backup}\n",
+    },
+    "en": {
+        "app.title": "Skeleton Teleop Console",
+        "status.not_started": "Not started",
+        "status.running": "Running",
+        "status.starting": "Starting",
+        "status.stopping": "Stopping",
+        "sidebar.brand": "Skeleton Teleop",
+        "sidebar.settings": "Settings",
+        "sidebar.dark": "Dark mode",
+        "sidebar.light": "Light mode",
+        "sidebar.settings_short": "S",
+        "sidebar.dark_short": "D",
+        "sidebar.light_short": "L",
+        "topbar.title": "Skeleton Teleop Console",
+        "topbar.subtitle": "Robot startup, alignment, teleoperation and camera monitoring",
+        "topbar.refresh": "Refresh",
+        "topbar.directory": "Folder",
+        "topbar.import_origin": "Import Origins",
+        "welcome.title": "Getting started",
+        "welcome.text": "Set the connection parameters and start the program. Once aligned, you can send Home or start teleoperation.",
+        "button.start": "Start Program",
+        "button.home": "Go Home",
+        "button.teleop": "Start Teleop",
+        "button.stop": "Exit Program",
+        "config.ip": "Robot IP",
+        "config.port": "Encoder Port",
+        "config.baud": "Baud Rate",
+        "alignment.title": "Alignment",
+        "alignment.no_data": "No alignment data yet",
+        "alignment.cell": "{arm}{joint}\nArm {start}\nSkel {skeleton}",
+        "alignment.step1_done": "Step 1 complete: arm aligned — continue with the skeleton",
+        "alignment.step1_progress": "Step 1: arm aligned {ok}/{total}",
+        "alignment.step2_progress": "Step 2: skeleton aligned {ok}/{total}",
+        "alignment.all_done": "All joints aligned — ready for teleoperation",
+        "alignment.progress": "{ok}/{total} aligned; adjust the red joints",
+        "camera.title": "Camera Capture",
+        "camera.start": "Start Cameras",
+        "camera.stop": "Stop",
+        "camera.capture": "Capture Frame",
+        "camera.swap": "Swap Wrists",
+        "camera.dir": "Save Folder",
+        "camera.placeholder": "Head D435 | Left D405 | Right D405",
+        "camera.role.head": "Head D435",
+        "camera.role.left": "Left Wrist D405",
+        "camera.role.right": "Right Wrist D405",
+        "camera.status.not_started": "Camera not started",
+        "camera.status.waiting": "Waiting to start cameras",
+        "camera.status.starting": "Starting cameras...",
+        "camera.status.running": "Cameras running",
+        "camera.status.stopped": "Cameras stopped",
+        "camera.status.failed": "Camera failed to start",
+        "camera.status.captured": "Captured {count} frames",
+        "camera.info.not_connected": "{label}: not connected",
+        "camera.missing_pillow": "Pillow is missing; cannot display/save camera frames: {error}",
+        "camera.failed_view": "Camera failed to start\n{error}",
+        "camera.thread_stopped": "Camera thread stopped; check the RealSense connection",
+        "camera.no_frames": "No camera frames received yet",
+        "camera.capture_failed": "Failed to save capture: {error}",
+        "camera.swap_unavailable": "Left and right wrist cameras are not both available to swap",
+        "camera.no_device": "No RealSense camera found",
+        "camera.assign_failed": "Failed to assign RealSense cameras",
+        "camera.open_failed": "Camera {serial} failed to start: {error}",
+        "camera.no_first_frame": "Camera {serial} opened but no color frame within {timeout} ms{details}",
+        "log.title": "Run Log",
+        "log.hint": "Control output and UI events",
+        "log.ready": "[UI] Ready. Click “Start Program”.\n",
+        "log.already_running": "[UI] Program is already running.\n",
+        "log.not_running": "[UI] Program is not running.\n",
+        "log.key_not_running": "[UI] Program is not running; key not sent.\n",
+        "log.started": "[UI] Started: PID={pid}\n",
+        "log.exited": "[UI] Program exited with code: {code}\n",
+        "log.esc_sent": "[UI] Sending ESC exit command.\n",
+        "log.terminate": "[UI] Still running after ESC; terminating process.\n",
+        "log.terminate_failed": "[UI] Termination failed: {error}\n",
+        "log.key_sent": "[UI] Key sent: {key}\n",
+        "log.send_key_failed": "[UI] Failed to send key: {error}\n",
+        "log.open_dir_failed": "[UI] Failed to open folder: {error}\n",
+        "log.ports_failed": "[UI] Failed to read serial ports: {error}\n",
+        "log.camera_pillow_missing": "[Camera] Pillow missing: {error}\n",
+        "log.camera_start_failed": "[Camera] Start failed: {error}\n",
+        "log.camera_started": "[Camera] Started: {info}\n",
+        "log.camera_stopped": "[Camera] Stopped\n",
+        "log.camera_read_failed": "[Camera] Read failed: {error}\n",
+        "log.camera_capture_saved": "[Camera] Capture saved: {path}\n",
+        "log.camera_capture_failed": "[Camera] Failed to save capture: {error}\n",
+        "log.camera_dir_selected": "[Camera] Save folder: {path}\n",
+        "log.camera_swapped": "[Camera] Left/right wrist cameras swapped\n",
+        "msg.already_running": "Program is already running.",
+        "msg.script_missing": "Control script not found:\n{path}",
+        "msg.script_missing_notice": "Start failed: control script not found.",
+        "msg.baud_invalid": "Baud rate must be a number",
+        "msg.baud_invalid_notice": "Invalid parameter: baud rate must be a number.",
+        "msg.start_failed_notice": "Start failed: {error}",
+        "msg.key_pynput": "pynput could not be loaded; cannot send control keys",
+        "msg.key_pynput_notice": "pynput could not be loaded; cannot send control keys.",
+        "msg.not_running_notice": "Program is not running; key not sent.",
+        "msg.terminate_failed": "Termination failed: {error}",
+        "msg.send_key_failed": "Failed to send key: {error}",
+        "msg.open_dir_failed": "Failed to open folder: {error}",
+        "msg.ports_failed": "Failed to read serial ports: {error}",
+        "dialog.start_failed": "Start Failed",
+        "dialog.param_error": "Invalid Parameter",
+        "dialog.key_failed": "Key Error",
+        "dialog.exit": "Exit",
+        "dialog.exit_running": "The control program is still running. Send the exit command first?",
+        "import.title": "Import Skeleton Origins",
+        "import.running": "The control program is running. Stop it before importing.\nThe running program keeps origins in memory and may overwrite the file.",
+        "import.file_title": "Select skeleton origin calibration file",
+        "import.filetype_calibration": "Calibration INI",
+        "import.filetype_all": "All files",
+        "import.is_servo": "The selected file is servo_config.ini itself.\nChoose the origin file exported by the calibration tool.",
+        "import.read_failed": "Failed to read file: {error}",
+        "import.no_data": "No usable origin data was found in the file.\nUse the file exported by the calibration tool (sections like [4] with a zero_offset_raw line).",
+        "import.config_missing": "Config file not found:\n{path}",
+        "import.confirm": "Write zero_offset_raw for {count} encoders to:\n{path}\n(IDs: {ids})\n\nOnly zero_offset_raw is changed; direction and [encoder_map] are preserved. The original file will be backed up first.\nRestart the control program afterwards to apply. Continue?",
+        "import.write_failed": "Write failed: {error}",
+        "import.detail": "Imported {total} origins, {changed} values changed",
+        "import.detail_appended": ", added {count} [ID] sections",
+        "import.notice": "{detail}. Restart the control program to apply.",
+        "import.done_title": "Import Complete",
+        "import.done": "{detail}.\n\nservo_config.ini updated. Original file backed up as:\n{backup}\nRestart the control program to apply.",
+        "import.id_separator": ", ",
+        "log.import_read_failed": "[Import] Read failed: {error}\n",
+        "log.import_write_failed": "[Import] Write failed: {error}\n",
+        "log.import_detail": "[Import] {detail} | source: {source} | backup: {backup}\n",
+    },
+}
+
+
+def _detect_language():
+    """语言优先级：环境变量 GUJIAYAOCAO_LANG > teleop_config.ini [ui] language > zh。"""
+    value = os.environ.get("GUJIAYAOCAO_LANG", "").strip().lower()
+    if not value:
+        try:
+            config = configparser.ConfigParser()
+            if os.path.isfile(TELEOP_CONFIG_FILE):
+                config.read(TELEOP_CONFIG_FILE, encoding="utf-8")
+                value = str(config.get("ui", "language", fallback="")).strip().lower()
+        except Exception:
+            value = ""
+    if value == "auto":
+        name = ""
+        try:
+            import locale
+            name = " ".join(str(part) for part in locale.getlocale() if part)
+            if not name:
+                name = str(locale.getdefaultlocale()[0] or "")
+        except Exception:
+            name = ""
+        if os.name == "nt" and (not name or name.lower().startswith("unknown")):
+            try:
+                import ctypes
+                lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+                name = "zh" if (lang_id & 0x3FF) == 0x04 else "en"
+            except Exception:
+                pass
+        if not name:
+            name = os.environ.get("LANG", "")
+        return "zh" if str(name).lower().startswith("zh") else "en"
+    if value in ("en", "en-us", "en_us", "english"):
+        return "en"
+    return "zh"
+
+
+LANGUAGE = _detect_language()
+
+
+def tr(key, **kwargs):
+    text = _STRINGS.get(LANGUAGE, {}).get(key) or _STRINGS["zh"].get(key, key)
+    if kwargs:
+        try:
+            return text.format(**kwargs)
+        except Exception:
+            return text
+    return text
 
 
 CAMERA_ROLES = (
-    ("head", "头部 D435"),
-    ("left_wrist", "左腕 D405"),
-    ("right_wrist", "右腕 D405"),
+    ("head", tr("camera.role.head")),
+    ("left_wrist", tr("camera.role.left")),
+    ("right_wrist", tr("camera.role.right")),
 )
 CAMERA_DEFAULT_DIR = os.path.join(SCRIPT_DIR, "camera_dataset")
 CAMERA_FIRST_FRAME_TIMEOUT_MS = 1500
 CAMERA_PREVIEW_MIN_HEIGHT = 620
+
+
+def read_origin_file(path):
+    """读取标定工具导出的原点文件，返回 {编码器ID: zero_offset_raw}。"""
+    config = configparser.ConfigParser()
+    config.optionxform = str
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        config.read_file(handle)
+    updates = {}
+    for section in config.sections():
+        try:
+            sid = int(section.strip())
+        except ValueError:
+            continue
+        try:
+            value = int(str(config[section].get("zero_offset_raw", "")).strip())
+        except ValueError:
+            continue
+        if 0 <= value < ENCODER_RESOLUTION:
+            updates[sid] = value
+    return updates
+
+
+def merge_origin_into_servo(path, updates):
+    """把 {ID: zero_offset_raw} 合并进 servo_config.ini。
+
+    只替换/新增 zero_offset_raw，保留 direction、[encoder_map]、注释和原有排版。
+    返回 (备份路径, 导入个数, 数值变化个数, 新增段落个数)。
+    """
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(newline)
+
+    # 段落索引：[(编码器ID 或 None, 段首行号, 段尾行号)]
+    sections = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if sections:
+                sid, start, _ = sections[-1]
+                sections[-1] = (sid, start, index)
+            try:
+                sid = int(stripped[1:-1].strip())
+            except ValueError:
+                sid = None
+            sections.append((sid, index, len(lines)))
+    if sections:
+        sid, start, _ = sections[-1]
+        sections[-1] = (sid, start, len(lines))
+
+    replacements = {}
+    insertions = {}
+    appended = []
+    changed = 0
+    for sid in sorted(updates):
+        value = updates[sid]
+        matches = [entry for entry in sections if entry[0] == sid]
+        if not matches:
+            appended.extend(["", f"[{sid}]", f"zero_offset_raw = {value}"])
+            changed += 1
+            continue
+        _, start, end = matches[0]
+        target = None
+        old_value = None
+        for index in range(start + 1, end):
+            stripped = lines[index].strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if "=" not in stripped:
+                continue
+            if stripped.split("=", 1)[0].strip() != "zero_offset_raw":
+                continue
+            target = index
+            try:
+                old_value = int(stripped.split("=", 1)[1].strip())
+            except ValueError:
+                old_value = None
+            break
+        if target is None:
+            insertions.setdefault(start, []).append(f"zero_offset_raw = {value}")
+            changed += 1
+        elif old_value != value:
+            indent = lines[target][:len(lines[target]) - len(lines[target].lstrip())]
+            replacements[target] = f"{indent}zero_offset_raw = {value}"
+            changed += 1
+
+    result = []
+    for index, line in enumerate(lines):
+        result.append(replacements.get(index, line))
+        result.extend(insertions.get(index, []))
+    result.extend(appended)
+
+    backup = f"{path}.bak_{time.strftime('%Y%m%d_%H%M%S')}"
+    shutil.copy2(path, backup)
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(newline.join(result))
+    return backup, len(updates), changed, len(appended) // 3
 
 
 class RealSenseCameraHub:
@@ -68,11 +474,11 @@ class RealSenseCameraHub:
         except Exception as exc:
             raise RuntimeError(f"RealSense device access failed: {exc}") from exc
         if not devices:
-            raise RuntimeError("未发现 RealSense 相机")
+            raise RuntimeError(tr("camera.no_device"))
 
         self.assignments = self._assign_roles(devices)
         if not self.assignments:
-            raise RuntimeError("未能分配 RealSense 相机")
+            raise RuntimeError(tr("camera.assign_failed"))
 
         started = {}
         try:
@@ -200,7 +606,7 @@ class RealSenseCameraHub:
                     pipeline.stop()
                 except Exception:
                     pass
-        raise RuntimeError(f"相机 {serial} 启动失败: {last_error}")
+        raise RuntimeError(tr("camera.open_failed", serial=serial, error=last_error))
 
     def _candidate_color_profiles(self, serial):
         preferred = [
@@ -309,13 +715,15 @@ class RealSenseCameraHub:
             if color_frame:
                 return self._frame_to_rgb(color_frame, color_format)
         details = f": {last_error}" if last_error else ""
-        raise RuntimeError(f"相机 {serial} 已打开，但 {timeout_ms} ms 内没有收到彩色帧{details}")
+        raise RuntimeError(
+            tr("camera.no_first_frame", serial=serial, timeout=timeout_ms, details=details)
+        )
 
 
 class TeleopFrontend(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("骨架摇操控制台")
+        self.title(tr("app.title"))
         self.geometry("1120x760")
         self.minsize(760, 620)
 
@@ -324,16 +732,16 @@ class TeleopFrontend(tk.Tk):
         self.log_queue = queue.Queue()
         self.keyboard = Controller() if Controller is not None else None
 
-        self.robot_ip_var = tk.StringVar(value="192.168.1.190")
+        self.robot_ip_var = tk.StringVar(value="6.6.7.190")
         self.port_var = tk.StringVar(value="/dev/ttyACM0")
         self.baud_var = tk.StringVar(value="1000000")
-        self.status_var = tk.StringVar(value="未启动")
+        self.status_var = tk.StringVar(value=tr("status.not_started"))
         self.pid_var = tk.StringVar(value="-")
-        self.alignment_summary_var = tk.StringVar(value="未收到对齐数据")
+        self.alignment_summary_var = tk.StringVar(value=tr("alignment.no_data"))
         self.theme_var = tk.StringVar(value="light")
-        self.camera_status_var = tk.StringVar(value="相机未启动")
+        self.camera_status_var = tk.StringVar(value=tr("camera.status.not_started"))
         self.camera_dir_var = tk.StringVar(value=CAMERA_DEFAULT_DIR)
-        self.camera_info_var = tk.StringVar(value="等待启动相机")
+        self.camera_info_var = tk.StringVar(value=tr("camera.status.waiting"))
 
 
         self.sidebar_collapsed = False
@@ -355,7 +763,7 @@ class TeleopFrontend(tk.Tk):
         self._build_ui()
         self._apply_theme()
         self._refresh_ports()
-        self._append_log("[界面] 等待启动。可点击“启动程序”。\n")
+        self._append_log(tr("log.ready"))
         self._poll_log_queue()
         self._refresh_state()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -425,7 +833,7 @@ class TeleopFrontend(tk.Tk):
 
         self.logo_mark = tk.Label(self.sidebar_head, text="M", width=3, height=2)
         self.logo_mark.grid(row=0, column=0, sticky="w")
-        self.logo_title = tk.Label(self.sidebar_head, text="骨架摇操", anchor="w")
+        self.logo_title = tk.Label(self.sidebar_head, text=tr("sidebar.brand"), anchor="w")
         self.logo_title.grid(row=0, column=1, sticky="ew", padx=(10, 6))
         self.sidebar_toggle = ttk.Button(self.sidebar_head, text="<", width=3, command=self._toggle_sidebar)
         self.sidebar_toggle.grid(row=0, column=2, sticky="e")
@@ -433,9 +841,9 @@ class TeleopFrontend(tk.Tk):
         self.sidebar_bottom = tk.Frame(self.sidebar, bd=0, highlightthickness=0)
         self.sidebar_bottom.grid(row=1, column=0, sticky="sew", padx=14, pady=(0, 16))
         self.sidebar_bottom.columnconfigure(0, weight=1)
-        self.settings_button = ttk.Button(self.sidebar_bottom, text="设置", command=self._focus_settings)
+        self.settings_button = ttk.Button(self.sidebar_bottom, text=tr("sidebar.settings"), command=self._focus_settings)
         self.settings_button.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        self.theme_button = ttk.Button(self.sidebar_bottom, text="深色模式", command=self._toggle_theme)
+        self.theme_button = ttk.Button(self.sidebar_bottom, text=tr("sidebar.dark"), command=self._toggle_theme)
         self.theme_button.grid(row=1, column=0, sticky="ew")
 
     def _build_topbar(self):
@@ -445,17 +853,18 @@ class TeleopFrontend(tk.Tk):
 
         title_box = tk.Frame(self.topbar, bd=0, highlightthickness=0)
         title_box.grid(row=0, column=0, sticky="w", padx=28, pady=(18, 12))
-        self.page_title = tk.Label(title_box, text="骨架摇操控制台", anchor="w")
+        self.page_title = tk.Label(title_box, text=tr("topbar.title"), anchor="w")
         self.page_title.grid(row=0, column=0, sticky="w")
-        self.page_subtitle = tk.Label(title_box, text="机器人启动、对齐、遥操与相机监控", anchor="w")
+        self.page_subtitle = tk.Label(title_box, text=tr("topbar.subtitle"), anchor="w")
         self.page_subtitle.grid(row=1, column=0, sticky="w", pady=(3, 0))
 
         self.status_pill = tk.Label(self.topbar, textvariable=self.status_var, padx=12, pady=5)
         self.status_pill.grid(row=0, column=1, sticky="e", padx=(0, 10))
         self.pid_label = tk.Label(self.topbar, textvariable=self.pid_var, padx=10, pady=5)
         self.pid_label.grid(row=0, column=2, sticky="e", padx=(0, 8))
-        ttk.Button(self.topbar, text="刷新", command=self._refresh_ports).grid(row=0, column=3, sticky="e", padx=(0, 8))
-        ttk.Button(self.topbar, text="目录", command=self._open_script_dir).grid(row=0, column=4, sticky="e", padx=(0, 28))
+        ttk.Button(self.topbar, text=tr("topbar.refresh"), command=self._refresh_ports).grid(row=0, column=3, sticky="e", padx=(0, 8))
+        ttk.Button(self.topbar, text=tr("topbar.directory"), command=self._open_script_dir).grid(row=0, column=4, sticky="e", padx=(0, 8))
+        ttk.Button(self.topbar, text=tr("topbar.import_origin"), command=self._import_origin).grid(row=0, column=5, sticky="e", padx=(0, 28))
 
     def _build_content(self):
         self.content_canvas = tk.Canvas(self.main, bd=0, highlightthickness=0)
@@ -482,11 +891,11 @@ class TeleopFrontend(tk.Tk):
         self.welcome = tk.Frame(self.teleop_panel, bd=0, highlightthickness=0)
         self.welcome.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 14))
         self.welcome.columnconfigure(0, weight=1)
-        self.welcome_title = tk.Label(self.welcome, text="准备开始", anchor="w")
+        self.welcome_title = tk.Label(self.welcome, text=tr("welcome.title"), anchor="w")
         self.welcome_title.grid(row=0, column=0, sticky="w")
         self.welcome_text = tk.Label(
             self.welcome,
-            text="配置连接参数后启动程序。对齐完成后可发送 Home 或开启遥操。",
+            text=tr("welcome.text"),
             anchor="w",
             justify=tk.LEFT,
         )
@@ -494,13 +903,13 @@ class TeleopFrontend(tk.Tk):
 
         self.quick_actions = tk.Frame(self.welcome, bd=0, highlightthickness=0)
         self.quick_actions.grid(row=2, column=0, sticky="w")
-        self.start_button = ttk.Button(self.quick_actions, text="启动程序", command=self._start_process)
+        self.start_button = ttk.Button(self.quick_actions, text=tr("button.start"), command=self._start_process)
         self.start_button.grid(row=0, column=0, padx=(0, 8))
-        self.home_button = ttk.Button(self.quick_actions, text="回 Home", command=lambda: self._tap_key("s"))
+        self.home_button = ttk.Button(self.quick_actions, text=tr("button.home"), command=lambda: self._tap_key("s"))
         self.home_button.grid(row=0, column=1, padx=(0, 8))
-        self.teleop_button = ttk.Button(self.quick_actions, text="开启遥操", command=lambda: self._tap_key("d"))
+        self.teleop_button = ttk.Button(self.quick_actions, text=tr("button.teleop"), command=lambda: self._tap_key("d"))
         self.teleop_button.grid(row=0, column=2, padx=(0, 8))
-        self.stop_button = ttk.Button(self.quick_actions, text="退出程序", command=self._stop_process)
+        self.stop_button = ttk.Button(self.quick_actions, text=tr("button.stop"), command=self._stop_process)
         self.stop_button.grid(row=0, column=3, padx=(0, 8))
 
         self.config_panel = tk.Frame(self.teleop_panel, bd=0, highlightthickness=1)
@@ -508,15 +917,15 @@ class TeleopFrontend(tk.Tk):
         for col in range(2):
             self.config_panel.columnconfigure(col, weight=1 if col == 1 else 0)
 
-        self.ip_label = tk.Label(self.config_panel, text="机器人 IP", anchor="w")
+        self.ip_label = tk.Label(self.config_panel, text=tr("config.ip"), anchor="w")
         self.ip_label.grid(row=0, column=0, sticky="w", padx=(16, 8), pady=(14, 6))
         self.robot_ip_entry = ttk.Entry(self.config_panel, textvariable=self.robot_ip_var, width=18)
         self.robot_ip_entry.grid(row=0, column=1, sticky="ew", pady=(14, 6), padx=(0, 16))
-        self.port_label = tk.Label(self.config_panel, text="编码器串口", anchor="w")
+        self.port_label = tk.Label(self.config_panel, text=tr("config.port"), anchor="w")
         self.port_label.grid(row=1, column=0, sticky="w", padx=(16, 8), pady=6)
         self.port_combo = ttk.Combobox(self.config_panel, textvariable=self.port_var, width=14)
         self.port_combo.grid(row=1, column=1, sticky="ew", pady=6, padx=(0, 16))
-        self.baud_label = tk.Label(self.config_panel, text="波特率", anchor="w")
+        self.baud_label = tk.Label(self.config_panel, text=tr("config.baud"), anchor="w")
         self.baud_label.grid(row=2, column=0, sticky="w", padx=(16, 8), pady=(6, 14))
         self.baud_entry = ttk.Entry(self.config_panel, textvariable=self.baud_var, width=12)
         self.baud_entry.grid(row=2, column=1, sticky="ew", pady=(6, 14), padx=(0, 16))
@@ -538,7 +947,7 @@ class TeleopFrontend(tk.Tk):
         head = tk.Frame(parent, bd=0, highlightthickness=0)
         head.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
         head.columnconfigure(1, weight=1)
-        self.alignment_title = tk.Label(head, text="对齐状态", anchor="w")
+        self.alignment_title = tk.Label(head, text=tr("alignment.title"), anchor="w")
         self.alignment_title.grid(row=0, column=0, sticky="w", padx=(0, 12))
         self.alignment_summary = tk.Label(head, textvariable=self.alignment_summary_var, anchor="w")
         self.alignment_summary.grid(row=0, column=1, sticky="ew")
@@ -561,7 +970,7 @@ class TeleopFrontend(tk.Tk):
                     font=("Microsoft YaHei UI", 9),
                     padx=7,
                     pady=6,
-                    width=9,
+                    width=10,
                     borderwidth=0,
                     anchor="center",
                     justify=tk.CENTER,
@@ -576,7 +985,7 @@ class TeleopFrontend(tk.Tk):
         head = tk.Frame(parent, bd=0, highlightthickness=0)
         head.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
         head.columnconfigure(1, weight=1)
-        self.camera_title = tk.Label(head, text="相机采集", anchor="w")
+        self.camera_title = tk.Label(head, text=tr("camera.title"), anchor="w")
         self.camera_title.grid(row=0, column=0, sticky="w", padx=(0, 12))
         self.camera_status = tk.Label(head, textvariable=self.camera_status_var, anchor="w")
         self.camera_status.grid(row=0, column=1, sticky="ew")
@@ -584,15 +993,15 @@ class TeleopFrontend(tk.Tk):
         controls = tk.Frame(parent, bd=0, highlightthickness=0)
         controls.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
         controls.columnconfigure(5, weight=1)
-        self.camera_start_button = ttk.Button(controls, text="启动相机", command=self._start_cameras)
+        self.camera_start_button = ttk.Button(controls, text=tr("camera.start"), command=self._start_cameras)
         self.camera_start_button.grid(row=0, column=0, padx=(0, 8))
-        self.camera_stop_button = ttk.Button(controls, text="停止", command=self._stop_cameras, state=tk.DISABLED)
+        self.camera_stop_button = ttk.Button(controls, text=tr("camera.stop"), command=self._stop_cameras, state=tk.DISABLED)
         self.camera_stop_button.grid(row=0, column=1, padx=(0, 8))
-        self.camera_capture_button = ttk.Button(controls, text="采集一帧", command=self._capture_camera_frame, state=tk.DISABLED)
+        self.camera_capture_button = ttk.Button(controls, text=tr("camera.capture"), command=self._capture_camera_frame, state=tk.DISABLED)
         self.camera_capture_button.grid(row=0, column=2, padx=(0, 8))
-        self.camera_swap_button = ttk.Button(controls, text="交换左右腕", command=self._swap_wrist_cameras, state=tk.DISABLED)
+        self.camera_swap_button = ttk.Button(controls, text=tr("camera.swap"), command=self._swap_wrist_cameras, state=tk.DISABLED)
         self.camera_swap_button.grid(row=0, column=3, padx=(0, 8))
-        self.camera_dir_button = ttk.Button(controls, text="保存目录", command=self._select_camera_dir)
+        self.camera_dir_button = ttk.Button(controls, text=tr("camera.dir"), command=self._select_camera_dir)
         self.camera_dir_button.grid(row=0, column=4, padx=(0, 8))
         self.camera_dir_entry = ttk.Entry(controls, textvariable=self.camera_dir_var)
         self.camera_dir_entry.grid(row=0, column=5, sticky="ew")
@@ -608,7 +1017,7 @@ class TeleopFrontend(tk.Tk):
 
         self.camera_view = tk.Label(
             self.camera_view_frame,
-            text="Head D435 | Left D405 | Right D405",
+            text=tr("camera.placeholder"),
             anchor="center",
             justify=tk.CENTER,
             borderwidth=0,
@@ -620,9 +1029,9 @@ class TeleopFrontend(tk.Tk):
         head = tk.Frame(parent, bd=0, highlightthickness=0)
         head.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
         head.columnconfigure(1, weight=1)
-        self.log_title = tk.Label(head, text="运行日志", anchor="w")
+        self.log_title = tk.Label(head, text=tr("log.title"), anchor="w")
         self.log_title.grid(row=0, column=0, sticky="w", padx=(0, 12))
-        self.log_hint = tk.Label(head, text="控制脚本输出与界面操作记录", anchor="w")
+        self.log_hint = tk.Label(head, text=tr("log.hint"), anchor="w")
         self.log_hint.grid(row=0, column=1, sticky="ew")
 
         body = tk.Frame(parent, bd=0, highlightthickness=0)
@@ -686,7 +1095,7 @@ class TeleopFrontend(tk.Tk):
 
         self._style_panel_labels(palette)
         self._reset_unset_alignment_cells()
-        self.theme_button.configure(text="浅色模式" if self.theme_var.get() == "dark" else "深色模式")
+        self.theme_button.configure(text=tr("sidebar.light") if self.theme_var.get() == "dark" else tr("sidebar.dark"))
         self._update_sidebar()
 
     def _style_panel_labels(self, palette):
@@ -764,13 +1173,15 @@ class TeleopFrontend(tk.Tk):
     def _update_sidebar(self):
         if self.sidebar_collapsed:
             self.logo_title.grid_remove()
-            self.settings_button.configure(text="S")
-            self.theme_button.configure(text="L" if self.theme_var.get() == "dark" else "D")
+            self.settings_button.configure(text=tr("sidebar.settings_short"))
+            self.theme_button.configure(
+                text=tr("sidebar.light_short") if self.theme_var.get() == "dark" else tr("sidebar.dark_short")
+            )
             self.sidebar_toggle.configure(text=">")
         else:
             self.logo_title.grid()
-            self.settings_button.configure(text="设置")
-            self.theme_button.configure(text="浅色模式" if self.theme_var.get() == "dark" else "深色模式")
+            self.settings_button.configure(text=tr("sidebar.settings"))
+            self.theme_button.configure(text=tr("sidebar.light") if self.theme_var.get() == "dark" else tr("sidebar.dark"))
             self.sidebar_toggle.configure(text="<")
 
     def _focus_settings(self):
@@ -799,13 +1210,13 @@ class TeleopFrontend(tk.Tk):
         try:
             from PIL import Image, ImageTk
         except Exception as exc:
-            self._show_notice(f"缺少 Pillow，无法显示/保存相机画面: {exc}")
-            self._append_log(f"[相机] 缺少 Pillow: {exc}\n")
+            self._show_notice(tr("camera.missing_pillow", error=exc))
+            self._append_log(tr("log.camera_pillow_missing", error=exc))
             return
 
         self.pil_image = Image
         self.pil_image_tk = ImageTk
-        self.camera_status_var.set("正在启动相机...")
+        self.camera_status_var.set(tr("camera.status.starting"))
         self.camera_start_button.configure(state=tk.DISABLED)
         self.camera_stop_button.configure(state=tk.DISABLED)
         self.camera_capture_button.configure(state=tk.DISABLED)
@@ -829,14 +1240,14 @@ class TeleopFrontend(tk.Tk):
         self.after(0, self._camera_start_succeeded, hub, meta)
 
     def _camera_start_failed(self, error):
-        self.camera_status_var.set("相机启动失败")
+        self.camera_status_var.set(tr("camera.status.failed"))
         self.camera_start_button.configure(state=tk.NORMAL)
         self.camera_stop_button.configure(state=tk.DISABLED)
         self.camera_capture_button.configure(state=tk.DISABLED)
         self.camera_swap_button.configure(state=tk.DISABLED)
-        self.camera_view.configure(image="", text=f"相机启动失败\n{error}")
-        self._show_notice(f"相机启动失败: {error}")
-        self._append_log(f"[相机] 启动失败: {error}\n")
+        self.camera_view.configure(image="", text=tr("camera.failed_view", error=error))
+        self._show_notice(tr("camera.failed_view", error=error))
+        self._append_log(tr("log.camera_start_failed", error=error))
 
     def _camera_start_succeeded(self, hub, meta):
         self.camera_hub = hub
@@ -851,12 +1262,12 @@ class TeleopFrontend(tk.Tk):
         self.camera_running = True
         self.camera_thread = threading.Thread(target=self._camera_read_loop, daemon=True)
         self.camera_thread.start()
-        self.camera_status_var.set("相机运行中")
+        self.camera_status_var.set(tr("camera.status.running"))
         self.camera_info_var.set(self._format_camera_info(meta))
         self.camera_stop_button.configure(state=tk.NORMAL)
         self.camera_capture_button.configure(state=tk.NORMAL)
         self.camera_swap_button.configure(state=tk.NORMAL if "left_wrist" in meta and "right_wrist" in meta else tk.DISABLED)
-        self._append_log(f"[相机] 已启动: {self.camera_info_var.get()}\n")
+        self._append_log(tr("log.camera_started", info=self.camera_info_var.get()))
         self._update_camera_preview()
 
     def _stop_cameras(self, quiet=False):
@@ -873,22 +1284,22 @@ class TeleopFrontend(tk.Tk):
         with self.camera_frames_lock:
             self.camera_latest_frames = {}
         self.camera_photo = None
-        self.camera_status_var.set("相机已停止")
-        self.camera_info_var.set("等待启动相机")
-        self.camera_view.configure(image="", text="Head D435 | Left D405 | Right D405")
+        self.camera_status_var.set(tr("camera.status.stopped"))
+        self.camera_info_var.set(tr("camera.status.waiting"))
+        self.camera_view.configure(image="", text=tr("camera.placeholder"))
         self.camera_start_button.configure(state=tk.NORMAL)
         self.camera_stop_button.configure(state=tk.DISABLED)
         self.camera_capture_button.configure(state=tk.DISABLED)
         self.camera_swap_button.configure(state=tk.DISABLED)
         if not quiet:
-            self._append_log("[相机] 已停止\n")
+            self._append_log(tr("log.camera_stopped"))
 
     def _camera_read_loop(self):
         while not self.camera_stop_event.is_set():
             try:
                 frames = self.camera_hub.read_frames() if self.camera_hub else {}
             except Exception as exc:
-                self.log_queue.put(f"[相机] 读取失败: {exc}\n")
+                self.log_queue.put(tr("log.camera_read_failed", error=exc))
                 break
             if frames:
                 with self.camera_frames_lock:
@@ -900,7 +1311,7 @@ class TeleopFrontend(tk.Tk):
             return
         if self.camera_thread and not self.camera_thread.is_alive():
             self._stop_cameras(quiet=True)
-            self._show_notice("相机线程已停止，请检查 RealSense 连接")
+            self._show_notice(tr("camera.thread_stopped"))
             return
         with self.camera_frames_lock:
             frames = {role: frame.copy() for role, frame in self.camera_latest_frames.items()}
@@ -959,16 +1370,17 @@ class TeleopFrontend(tk.Tk):
             tile_x = x + max(0, (cell_w - tile_w) // 2)
             mosaic.paste(tile, (tile_x, y + label_h))
 
-        paste_camera("head", "头部 D435", 0, 0, mosaic_w)
-        paste_camera("left_wrist", "左腕 D405", 0, row_h, tile_w)
-        paste_camera("right_wrist", "右腕 D405", tile_w, row_h, tile_w)
+        labels = dict(CAMERA_ROLES)
+        paste_camera("head", labels["head"], 0, 0, mosaic_w)
+        paste_camera("left_wrist", labels["left_wrist"], 0, row_h, tile_w)
+        paste_camera("right_wrist", labels["right_wrist"], tile_w, row_h, tile_w)
         return mosaic
 
     def _capture_camera_frame(self):
         with self.camera_frames_lock:
             frames = {role: frame.copy() for role, frame in self.camera_latest_frames.items()}
         if not frames:
-            self._show_notice("还没有收到相机画面", is_error=False)
+            self._show_notice(tr("camera.no_frames"), is_error=False)
             return
 
         self.camera_capture_count += 1
@@ -996,22 +1408,22 @@ class TeleopFrontend(tk.Tk):
             with open(os.path.join(sample_dir, "metadata.json"), "w", encoding="utf-8") as fp:
                 json.dump(metadata, fp, ensure_ascii=False, indent=2)
         except Exception as exc:
-            self._show_notice(f"采集保存失败: {exc}")
-            self._append_log(f"[相机] 采集保存失败: {exc}\n")
+            self._show_notice(tr("camera.capture_failed", error=exc))
+            self._append_log(tr("log.camera_capture_failed", error=exc))
             return
 
-        self.camera_status_var.set(f"已采集 {self.camera_capture_count} 帧")
-        self._append_log(f"[相机] 已保存采集帧: {sample_dir}\n")
+        self.camera_status_var.set(tr("camera.status.captured", count=self.camera_capture_count))
+        self._append_log(tr("log.camera_capture_saved", path=sample_dir))
 
     def _select_camera_dir(self):
         selected = filedialog.askdirectory(initialdir=self.camera_dir_var.get() or SCRIPT_DIR)
         if selected:
             self.camera_dir_var.set(selected)
-            self._append_log(f"[相机] 保存目录: {selected}\n")
+            self._append_log(tr("log.camera_dir_selected", path=selected))
 
     def _swap_wrist_cameras(self):
         if self.camera_hub is None or not self.camera_hub.swap_wrist_roles():
-            self._show_notice("当前没有左右腕两路相机可交换", is_error=False)
+            self._show_notice(tr("camera.swap_unavailable"), is_error=False)
             return
         with self.camera_frames_lock:
             left = self.camera_latest_frames.get("left_wrist")
@@ -1026,7 +1438,7 @@ class TeleopFrontend(tk.Tk):
                 self.camera_latest_frames.pop("right_wrist", None)
         self.camera_latest_meta = dict(self.camera_hub.pipelines)
         self.camera_info_var.set(self._format_camera_info(self.camera_latest_meta))
-        self._append_log("[相机] 已交换左右腕相机\n")
+        self._append_log(tr("log.camera_swapped"))
 
     def _format_camera_info(self, meta):
         parts = []
@@ -1038,7 +1450,7 @@ class TeleopFrontend(tk.Tk):
                 format_suffix = f" {color_format}" if color_format else ""
                 parts.append(f"{label}: {item.get('name', 'RealSense')} #{item.get('serial', '-')} {width}x{height}@{fps}{format_suffix}")
             else:
-                parts.append(f"{label}: 未连接")
+                parts.append(tr("camera.info.not_connected", label=label))
         return " | ".join(parts)
 
     def _refresh_ports(self):
@@ -1049,8 +1461,8 @@ class TeleopFrontend(tk.Tk):
         except Exception as exc:
             ports = []
             if hasattr(self, "notice"):
-                self._show_notice(f"串口列表读取失败: {exc}")
-            self._append_log(f"[界面] 串口列表读取失败: {exc}\n")
+                self._show_notice(tr("msg.ports_failed", error=exc))
+            self._append_log(tr("log.ports_failed", error=exc))
 
         if self.port_var.get() and self.port_var.get() not in ports:
             ports.insert(0, self.port_var.get())
@@ -1058,18 +1470,18 @@ class TeleopFrontend(tk.Tk):
 
     def _start_process(self):
         if self._is_running():
-            self._append_log("[界面] 程序已在运行。\n")
+            self._append_log(tr("log.already_running"))
             return
 
         if not FROZEN and not os.path.isfile(CONTROL_SCRIPT):
-            messagebox.showerror("启动失败", f"找不到控制脚本:\n{CONTROL_SCRIPT}")
-            self._show_notice("启动失败：找不到控制脚本。")
+            messagebox.showerror(tr("dialog.start_failed"), tr("msg.script_missing", path=CONTROL_SCRIPT))
+            self._show_notice(tr("msg.script_missing_notice"))
             return
 
         baud = self.baud_var.get().strip()
         if not baud.isdigit():
-            messagebox.showerror("参数错误", "波特率必须是数字")
-            self._show_notice("参数错误：波特率必须是数字。")
+            messagebox.showerror(tr("dialog.param_error"), tr("msg.baud_invalid"))
+            self._show_notice(tr("msg.baud_invalid_notice"))
             return
 
         env = os.environ.copy()
@@ -1084,7 +1496,7 @@ class TeleopFrontend(tk.Tk):
         # 打包后由同一个 exe 以 --run-control 模式运行控制脚本
         command = [sys.executable, "--run-control"] if FROZEN else [sys.executable, "-u", CONTROL_SCRIPT]
 
-        self.status_var.set("启动中")
+        self.status_var.set(tr("status.starting"))
         self._set_busy(True)
         self._reset_alignment_panel()
         try:
@@ -1103,13 +1515,13 @@ class TeleopFrontend(tk.Tk):
         except Exception as exc:
             self.process = None
             self._set_busy(False)
-            messagebox.showerror("启动失败", str(exc))
-            self._show_notice(f"启动失败: {exc}")
+            messagebox.showerror(tr("dialog.start_failed"), str(exc))
+            self._show_notice(tr("msg.start_failed_notice", error=exc))
             return
 
         self.reader_thread = threading.Thread(target=self._read_process_output, daemon=True)
         self.reader_thread.start()
-        self._append_log(f"[界面] 已启动: PID={self.process.pid}\n")
+        self._append_log(tr("log.started", pid=self.process.pid))
         self._set_busy(False)
         self._refresh_state()
 
@@ -1119,16 +1531,16 @@ class TeleopFrontend(tk.Tk):
         for line in self.process.stdout:
             self.log_queue.put(line)
         code = self.process.wait()
-        self.log_queue.put(f"[界面] 程序已退出，退出码: {code}\n")
+        self.log_queue.put(tr("log.exited", code=code))
 
     def _stop_process(self):
         if not self._is_running():
-            self._append_log("[界面] 程序未运行。\n")
+            self._append_log(tr("log.not_running"))
             return
 
-        self.status_var.set("停止中")
+        self.status_var.set(tr("status.stopping"))
         self._set_busy(True)
-        self._append_log("[界面] 发送 ESC 退出指令。\n")
+        self._append_log(tr("log.esc_sent"))
         self._tap_key("esc", quiet=True)
         self.after(1800, self._terminate_if_needed)
 
@@ -1137,7 +1549,7 @@ class TeleopFrontend(tk.Tk):
             self._set_busy(False)
             self._refresh_state()
             return
-        self._append_log("[界面] ESC 后仍在运行，执行进程终止。\n")
+        self._append_log(tr("log.terminate"))
         try:
             if os.name == "nt":
                 # 打包后的 onefile exe 是“引导进程 + 子进程”，需要杀掉整个进程树
@@ -1150,19 +1562,19 @@ class TeleopFrontend(tk.Tk):
             else:
                 self.process.terminate()
         except Exception as exc:
-            self._append_log(f"[界面] 终止失败: {exc}\n")
-            self._show_notice(f"终止失败: {exc}")
+            self._append_log(tr("log.terminate_failed", error=exc))
+            self._show_notice(tr("msg.terminate_failed", error=exc))
         self._set_busy(False)
         self._refresh_state()
 
     def _tap_key(self, key_name, quiet=False):
         if key_name != "esc" and not self._is_running():
-            self._append_log("[界面] 程序未运行，按键未发送。\n")
-            self._show_notice("程序未运行，按键未发送。", is_error=False)
+            self._append_log(tr("log.key_not_running"))
+            self._show_notice(tr("msg.not_running_notice"), is_error=False)
             return
         if self.keyboard is None:
-            messagebox.showerror("按键失败", "未能加载 pynput，无法发送控制按键")
-            self._show_notice("未能加载 pynput，无法发送控制按键。")
+            messagebox.showerror(tr("dialog.key_failed"), tr("msg.key_pynput"))
+            self._show_notice(tr("msg.key_pynput_notice"))
             return
 
         try:
@@ -1175,11 +1587,11 @@ class TeleopFrontend(tk.Tk):
                 time.sleep(0.05)
                 self.keyboard.release(key_name)
             if not quiet:
-                self._append_log(f"[界面] 已发送按键: {key_name}\n")
+                self._append_log(tr("log.key_sent", key=key_name))
             self._hide_notice()
         except Exception as exc:
-            self._append_log(f"[界面] 发送按键失败: {exc}\n")
-            self._show_notice(f"发送按键失败: {exc}")
+            self._append_log(tr("log.send_key_failed", error=exc))
+            self._show_notice(tr("msg.send_key_failed", error=exc))
 
     def _open_script_dir(self):
         try:
@@ -1188,18 +1600,91 @@ class TeleopFrontend(tk.Tk):
             else:
                 subprocess.Popen(["xdg-open", SCRIPT_DIR])
         except Exception as exc:
-            self._append_log(f"[界面] 打开目录失败: {exc}\n")
-            self._show_notice(f"打开目录失败: {exc}")
+            self._append_log(tr("log.open_dir_failed", error=exc))
+            self._show_notice(tr("msg.open_dir_failed", error=exc))
+
+    def _import_origin(self):
+        """选择标定工具导出的原点文件，把 zero_offset_raw 写入 servo_config.ini。"""
+        if self._is_running():
+            messagebox.showwarning(
+                tr("import.title"),
+                tr("import.running"),
+                parent=self,
+            )
+            return
+
+        path = filedialog.askopenfilename(
+            parent=self,
+            title=tr("import.file_title"),
+            initialdir=SCRIPT_DIR,
+            filetypes=[
+                (tr("import.filetype_calibration"), "*.ini"),
+                (tr("import.filetype_all"), "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            if os.path.samefile(path, SERVO_CONFIG_FILE):
+                messagebox.showerror(tr("import.title"), tr("import.is_servo"), parent=self)
+                return
+        except OSError:
+            pass
+
+        try:
+            updates = read_origin_file(path)
+        except Exception as exc:
+            self._append_log(tr("log.import_read_failed", error=exc))
+            messagebox.showerror(tr("import.title"), tr("import.read_failed", error=exc), parent=self)
+            return
+        if not updates:
+            messagebox.showerror(tr("import.title"), tr("import.no_data"), parent=self)
+            return
+        if not os.path.isfile(SERVO_CONFIG_FILE):
+            messagebox.showerror(
+                tr("import.title"),
+                tr("import.config_missing", path=SERVO_CONFIG_FILE),
+                parent=self,
+            )
+            return
+
+        id_text = tr("import.id_separator").join(str(sid) for sid in sorted(updates))
+        if not messagebox.askyesno(
+            tr("import.title"),
+            tr("import.confirm", count=len(updates), path=SERVO_CONFIG_FILE, ids=id_text),
+            parent=self,
+        ):
+            return
+
+        try:
+            backup, total, changed, appended = merge_origin_into_servo(SERVO_CONFIG_FILE, updates)
+        except Exception as exc:
+            self._append_log(tr("log.import_write_failed", error=exc))
+            messagebox.showerror(tr("import.title"), tr("import.write_failed", error=exc), parent=self)
+            return
+
+        detail = tr("import.detail", total=total, changed=changed)
+        if appended:
+            detail += tr("import.detail_appended", count=appended)
+        self._append_log(
+            tr("log.import_detail", detail=detail, source=os.path.basename(path), backup=os.path.basename(backup))
+        )
+        self._show_notice(tr("import.notice", detail=detail), is_error=False)
+        messagebox.showinfo(
+            tr("import.done_title"),
+            tr("import.done", detail=detail, backup=os.path.basename(backup)),
+            parent=self,
+        )
 
     def _is_running(self):
         return self.process is not None and self.process.poll() is None
 
     def _refresh_state(self):
         if self._is_running():
-            self.status_var.set("运行中")
+            self.status_var.set(tr("status.running"))
             self.pid_var.set(f"PID {self.process.pid}")
         elif not self.busy:
-            self.status_var.set("未启动")
+            self.status_var.set(tr("status.not_started"))
             self.pid_var.set("PID -")
         self._refresh_button_states()
         self.after(1000, self._refresh_state)
@@ -1231,6 +1716,7 @@ class TeleopFrontend(tk.Tk):
 
         palette = self._palette()
         start_tol = float(payload.get("start_tol", 5.0))
+        skeleton_tol = float(payload.get("skeleton_tol", 10.0))
         stage = payload.get("stage", "ready")
         ok_count = 0
         total_count = 14
@@ -1239,19 +1725,18 @@ class TeleopFrontend(tk.Tk):
             arm_data = payload.get(arm, {})
             start_err = arm_data.get("start_err") or [None] * 7
             skeleton_err = arm_data.get("skeleton_err") or [None] * 7
-            skeleton_aligned = arm_data.get("skeleton_aligned") or [False] * 7
 
             for joint in range(7):
                 start_value = start_err[joint] if joint < len(start_err) else None
                 skeleton_value = skeleton_err[joint] if joint < len(skeleton_err) else None
-                skeleton_latched = bool(skeleton_aligned[joint]) if joint < len(skeleton_aligned) else False
                 start_ok = start_value is not None and start_value <= start_tol
+                # 颜色按“当前误差”实时判断，不用控制端的锁存标志：
+                # 骨架关节进入容差后会锁存为已对齐，若用锁存标志，关节移开后颜色也不会变。
+                skeleton_ok = skeleton_value is not None and skeleton_value <= skeleton_tol
                 if stage == "arm":
                     aligned = start_ok
-                elif stage == "skeleton":
-                    aligned = skeleton_latched
                 else:
-                    aligned = start_ok and skeleton_latched
+                    aligned = skeleton_ok
                 if aligned:
                     ok_count += 1
 
@@ -1260,22 +1745,34 @@ class TeleopFrontend(tk.Tk):
                 cell = self.alignment_cells.get((arm, joint))
                 if cell is not None:
                     cell.configure(
-                        text=f"{arm}{joint + 1}\n起 {start_text}\n骨 {skeleton_text}",
+                        text=tr(
+                            "alignment.cell",
+                            arm=arm,
+                            joint=joint + 1,
+                            start=start_text,
+                            skeleton=skeleton_text,
+                        ),
                         bg=palette["success"] if aligned else palette["danger"],
                         fg="#ffffff",
                     )
 
         if stage == "arm":
             if ok_count == total_count:
-                self.alignment_summary_var.set("第一步完成：机械臂已对齐，请继续对齐骨架")
+                self.alignment_summary_var.set(tr("alignment.step1_done"))
             else:
-                self.alignment_summary_var.set(f"第一步：机械臂已对齐 {ok_count}/{total_count} 个关节")
+                self.alignment_summary_var.set(
+                    tr("alignment.step1_progress", ok=ok_count, total=total_count)
+                )
         elif stage == "skeleton":
-            self.alignment_summary_var.set(f"第二步：骨架已对齐 {ok_count}/{total_count} 个关节")
+            self.alignment_summary_var.set(
+                tr("alignment.step2_progress", ok=ok_count, total=total_count)
+            )
         elif ok_count == total_count:
-            self.alignment_summary_var.set("全部关节已对齐，可以启动摇操")
+            self.alignment_summary_var.set(tr("alignment.all_done"))
         else:
-            self.alignment_summary_var.set(f"已对齐 {ok_count}/{total_count} 个关节；红色关节需要继续调整")
+            self.alignment_summary_var.set(
+                tr("alignment.progress", ok=ok_count, total=total_count)
+            )
 
     def _reset_unset_alignment_cells(self):
         palette = self._palette()
@@ -1285,7 +1782,7 @@ class TeleopFrontend(tk.Tk):
 
     def _reset_alignment_panel(self):
         palette = self._palette()
-        self.alignment_summary_var.set("未收到对齐数据")
+        self.alignment_summary_var.set(tr("alignment.no_data"))
         for (arm, joint), cell in self.alignment_cells.items():
             cell.configure(text=f"{arm}{joint + 1}\n--", bg=palette["surface_alt"], fg=palette["muted"])
 
@@ -1299,7 +1796,7 @@ class TeleopFrontend(tk.Tk):
 
     def _on_close(self):
         if self._is_running():
-            if not messagebox.askyesno("退出界面", "控制程序仍在运行，是否先发送退出指令？"):
+            if not messagebox.askyesno(tr("dialog.exit"), tr("dialog.exit_running")):
                 return
             self._stop_cameras(quiet=True)
             self._stop_process()

@@ -19,7 +19,7 @@
 - **RealSense 三路相机**：头部 D455/D435 + 左右腕 D405，拼接预览、左右腕交换、按帧采集（含 `metadata.json`）。
 - **舵机原点标定工具**：GUI 逐关节记录正/负限位，按实际运动路径自动计算中点，支持行程超过 180° 的关节，人工确认后导出。
 - **全部参数可配置**：`teleop_config.ini` / `gripper_config.ini` / `servo_config.ini`。
-- **便携版 exe**：PyInstaller 打包，复制到其他 Windows 电脑解压即用。
+- **便携版程序**：PyInstaller 打包，Windows 为 exe、Ubuntu 为可执行文件，复制到目标机解压即用。
 
 ---
 
@@ -54,6 +54,7 @@ GUJIA/                                  ← 本仓库根目录
 ├─ README.md
 ├─ .gitignore
 ├─ .gitattributes
+├─ docs/                              开发与打包文档
 └─ GUJIA/
    ├─ FD1.9.6/                         第三方舵机调试工具（可选）
    └─ SDK_PYTHON/
@@ -72,7 +73,7 @@ GUJIA/                                  ← 本仓库根目录
       ├─ libKine.dll / .so             运动学动态库
       ├─ start_gujiayaocao_frontend.bat
       ├─ camera_dataset/               相机采集输出（不入库）
-      ├─ packaging/                    exe 打包脚本与使用说明
+      ├─ packaging/                    打包脚本（Windows / Ubuntu）与使用说明
       │  ├─ teleop_launcher.py
       │  ├─ build_exe.py
       │  └─ 使用说明.txt
@@ -193,12 +194,16 @@ target_open = -0.15   # 张开对应的 MIT 位置目标（rad）
 ### 界面
 
 - **侧边栏**：折叠、设置、深色/浅色模式；
-- **顶部**：运行状态、PID、刷新串口、打开目录；
+- **顶部**：运行状态、PID、刷新串口、打开目录、导入骨架原点；
 - **准备开始**：启动程序 / 回 Home / 开启遥操 / 退出程序；
 - **连接参数**：机器人 IP、编码器串口、波特率；
-- **对齐状态**：A/L、B/R 两行共 14 个关节，显示 `起 xx°`（起始点误差）和 `骨 xx°`（骨架误差），绿色=已对齐，红色=未对齐；
+- **对齐状态**：A/L、B/R 两行共 14 个关节，显示 `起 xx°`（起始点误差）和 `骨 xx°`（骨架误差），绿/红按**当前误差**实时判断（绿=此刻在容差内，红=超出），角度和颜色同步刷新；
 - **相机采集**：启动/停止、采集一帧、交换左右腕、保存目录；
-- **运行日志**：控制脚本输出和界面操作记录（20Hz 对齐 JSON 不刷屏）。
+- **运行日志**：控制脚本输出和界面操作记录（20Hz 对齐 JSON 不刷屏）；
+- **界面语言**：默认中文；`teleop_config.ini` 的 `[ui] language` 设为 `en`、环境变量
+  `GUJIAYAOCAO_LANG=en` 或启动参数 `--lang en` 可切换英文，`auto` 跟随系统语言。
+  源码运行也可直接执行 `python gujiayaocao_0817_frontend_en.py`。
+  注意：控制脚本自身的日志输出仍是中文。
 
 ### 操作步骤
 
@@ -210,7 +215,8 @@ target_open = -0.15   # 张开对应的 MIT 位置目标（rad）
    - 点「回 Home」也可以自动插值回到起始点位（回 Home 期间和到位后不可拖动）。
 4. **第二步：骨架对齐**
    - 穿戴骨架，逐个关节摆到与机械臂相同的姿态；
-   - 每个骨架关节误差进入 ±10° 后会**锁存**为已对齐，不需要一直保持；
+   - 每个骨架关节误差进入 ±10° 后会**锁存**为已对齐，不需要一直保持（锁存只用于启动判断）；
+   - 格子颜色是按**实时误差**显示的：关节移出容差会立刻变红，与锁存状态无关；
    - 前端 14 个格子全部变绿后，日志提示"可以按右踏板开启摇操"。
 5. **开启遥操**
    - 踩右踏板（或点「开启遥操」）：先以 0.2°/周期插值到骨架姿态，然后进入跟随；
@@ -244,30 +250,55 @@ python CalibrationOfTheOrigin.py
 
 ### 流程
 
-1. 选择编码器串口并连接（只读读取 `servo_config.ini` 的 `[encoder_map]` 用于关节命名）；
+1. 选择编码器串口并连接（只读读取 `servo_config.ini` 的 `[encoder_map]` 和 `direction`）；
+   夹爪（ID 8/16）连接后自动取第一帧读数（最大张开）作为原点，直接点「确认」即可；
 2. 把某个关节转到**机械正限位**，点该行「记正限位」；
 3. 转到**机械负限位**，点「记负限位」；
-4. 程序按**实际运动路径的中点**计算原点，状态变为「待确认」；
+4. 程序按**实际运动路径**和**关节额定范围**计算原点，状态变为「待确认」；
 5. 人工核对后点「确认」，该行锁定（可「取消确认」重测）；
-6. 全部确认后「导出结果...」，生成独立的 ini 文件。
+6. 全部确认后「导出结果...」，生成独立的 ini 文件；
+7. 在摇操前端点「导入骨架原点」，选择该 ini，程序会把 `zero_offset_raw` 自动写回
+   `servo_config.ini`（只改零点，`direction` / `[encoder_map]` 不动，原文件自动备份），
+   重启控制程序生效。
 
 ### 界面规则
 
 - 记录任一限位后关节名称变**蓝**，正负限位都记录后变**绿**；
+- 夹爪行不显示「记正限位/记负限位」，只有「重取张开值」和「确认」；状态依次为「等待张开值」→「待确认」→「已确认」，取错张开值时点「重取张开值」用当前读数重取；
 - 每个记录按钮再点一次 = 清空该限位，可反复重测；
-- 记录完成后，正/负限位以**相对标定原点的角度**显示（如 `+164.1° / −164.2°`），便于和额定关节范围对照；
-- 记录前有稳定性检查：最近约 0.24 秒读数波动超过 0.7° 会拒绝记录，提示"等关节停稳"。
+- 记录完成后，正/负限位以**关节空间角度**显示（已按 `direction` 换算）：对称关节如 `+164.1° / −164.2°`，四轴应为 `+45° / −143°`；
+- 记录前有稳定性检查：最近约 0.24 秒读数波动超过 0.7° 会拒绝记录，提示"等关节停稳"；
+- 四轴的记录顺序与 `direction` 不一致、或实测行程与额定范围相差超过 10° 时，原点变**红**并提示核对（原点按 `direction` 计算，记录顺序本身不影响结果）；
+- 修改了 `servo_config.ini` / `teleop_config.ini` 后点「重读配置」，无需重启即可重算。
 
 ### 计算原理
 
 - 连续跟踪相邻帧编码器增量并累计展开位置，按实际运动路径取中点；
 - 因此 **行程超过 180° 的关节不会算成补角**，恰好 180° 的关节也没有二选一歧义；
+- **对称关节**（未配置额定范围）原点 = 路径中点；
+- **夹爪**（ID 8/16）不测限位：原点 = 连接后第一帧读数（最大张开），不做行程校验；
+- **非对称关节**（四轴 A4/B4，额定 -143°~+45°）中点不是零点，原点按额定范围折算：
+  `原点 = 路径中点 − direction × (min+max)/2 ÷ (360/4096)`，使正/负限位分别落在 +45°/−143°；
+- 实测行程与额定行程相差超过 10° 会警告，确认时再次提示（检查两端是否都到限位）；
 - 记录时请让关节从一个硬限位**连续**移动到另一个硬限位，中途不要绕圈。
+
+### 关节额定范围配置
+
+额定范围写在 `teleop_config.ini` 的 `[joint_range]`，键为关节名（A1~A7 / B1~B7）或编码器 ID，值为 `min,max`（度，关节空间）：
+
+```ini
+[joint_range]
+A4 = -143,45
+B4 = -143,45
+```
+
+未列出的关节按对称范围处理（原点=中点）。程序内置了四轴 A4/B4 的默认值，配置文件可覆盖。
 
 ### 注意事项
 
 - **`servo_config.ini` 只读**：标定程序不会修改它；导出时如果选择了它也会被拒绝；
-- 导出的 `zero_offset_raw` 需要人工核对后合并进 `servo_config.ini`；
+- 导出的 `zero_offset_raw` 可在摇操前端点「导入骨架原点」直接写入 `servo_config.ini`：只替换/新增 `zero_offset_raw`，保留 `direction`、`[encoder_map]`、注释和排版，写入前自动备份为 `servo_config.ini.bak_时间戳`；导入时控制程序必须处于停止状态，导入后重启控制程序生效；
+- 导出文件不是 `servo_config.ini` 的替代品（缺 `direction` 和 `[encoder_map]`），不要直接覆盖；
 - 夹爪不需要中点原点，见下文"夹爪端点标定"。
 
 ---
@@ -276,22 +307,30 @@ python CalibrationOfTheOrigin.py
 
 夹爪是一个电机，闭合/张开是电机的正/反向旋转。摇操按端点线性映射：
 
-1. 用标定工具观察夹爪编码器（ID8 / ID16）；
-2. 记录**完全闭合**和**完全张开**时的原始值；
-3. 填入 `gripper_config.ini`：
+- **张开端点 = `servo_config.ini` 里该 ID 的 `zero_offset_raw`**（外骨骼张开最大值），
+  由标定工具 / 前端「导入骨架原点」写入；以后只更新张开最大值即可，不用改 `gripper_config.ini`；
+- **闭合端点**在 `gripper_config.ini` 的 `closed_raw` 配置（ID8 左 / ID16 右）。
+
+1. 测量外骨骼夹爪**完全闭合**时的编码器原始值；
+2. 填入 `gripper_config.ini`（`open_raw` 可省略，仅在 servo_config 缺少零点时兜底）：
 
 ```ini
+[left]
+closed_raw = 399
+target_closed = 1.1
+target_open = -0.15
+
 [right]
-closed_raw = 836
-open_raw = 652
+closed_raw = 4024
 target_closed = 1.1
 target_open = -0.15
 ```
 
-4. 如果张开/闭合方向反了，互换 `target_closed` / `target_open`；
-5. 没有配置的夹爪退回旧的 `abs(角度)/9` 归一化。
+3. 如果张开/闭合方向反了，互换 `target_closed` / `target_open`；
+4. 没有配置 `closed_raw` 或闭合=张开的夹爪退回旧的 `abs(角度)/9` 归一化。
 
-端点映射与编码器零点无关：无论 `servo_config.ini` 里夹爪的 `zero_offset_raw` 是中点还是端点，结果一致。
+归一化公式：`norm = (raw - closed_raw) / (open_raw - closed_raw)`（按最短方向展开），
+`open_raw` 取 `zero_offset_raw`，`closed_raw` 取本文件，正反方向自动适配。
 
 ---
 
@@ -340,7 +379,7 @@ __ALIGN_STATUS__{"start_tol":5.0,"skeleton_tol":10.0,...,"stage":"arm|skeleton|r
 
 ---
 
-## 打包成便携版 exe
+## 打包成便携版程序（Windows / Ubuntu）
 
 在 `SDK_PYTHON` 下执行：
 
@@ -348,22 +387,27 @@ __ALIGN_STATUS__{"start_tol":5.0,"skeleton_tol":10.0,...,"stage":"arm|skeleton|r
 python packaging/build_exe.py
 ```
 
+脚本会按平台自动选择动态库（`.dll` / `.so`）、`--add-binary` 分隔符（`;` / `:`）和 `--windowed`：
+Windows 产物是 `.exe`，Ubuntu 产物是无扩展名的可执行文件。
+
 生成 `release/`：
 
-- `GujiaTeleop.exe` —— 摇操控制台（前端 + 控制脚本同一个 exe）
-- `OriginCalibration.exe` —— 舵机原点标定
+- `GujiaTeleop(.exe)` —— 摇操控制台（前端 + 控制脚本同一个程序）
+- `OriginCalibration(.exe)` —— 舵机原点标定
 - `servo_config.ini` / `gripper_config.ini` / `teleop_config.ini`
-- `libMarvinSDK.dll` / `libKine.dll`
+- `libMarvinSDK.dll|.so` / `libKine.dll|.so`
 - `使用说明.txt`
 
-同时生成 `release/GujiaTeleop_release.zip`（在 release 文件夹内）。复制到其他 Windows 10/11 64 位电脑解压即可使用。
+同时生成 `release/GujiaTeleop_release.zip`（在 release 文件夹内）。复制到目标机解压即可使用。
 
 说明：
 
-- exe 是 PyInstaller **onefile**，首次启动需要解压运行库，会慢几秒；
+- 程序是 PyInstaller **onefile**，首次启动需要解压运行库，会慢几秒；
 - 打包产物（`release/`、zip）不入库；
-- 打包后配置和相机输出目录都在 **exe 所在文件夹**；
-- 前端停止控制进程时使用 `taskkill /T` 结束整个进程树，避免 onefile 引导进程残留。
+- 打包后配置和相机输出目录都在 **可执行文件所在文件夹**；
+- 前端停止控制进程时使用 `taskkill /T` 结束整个进程树，避免 onefile 引导进程残留；
+- **Ubuntu 的系统依赖、串口/相机权限、手动打包命令和排障**，见
+  [`docs/打包教程-Windows与Ubuntu.md`](docs/打包教程-Windows与Ubuntu.md)。
 
 ---
 

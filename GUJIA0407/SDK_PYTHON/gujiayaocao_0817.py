@@ -118,6 +118,10 @@ SKELETON_REALIGN_TOL_DEG = float(
     os.environ.get("GUJIAYAOCAO_SKELETON_REALIGN_TOL_DEG")
     or _cfg_float("robot", "skeleton_realign_tol_deg", 30.0)
 )
+# 关节角度偏置（度，按机械臂 J1~J7 顺序）：骨架编码器角度 + 偏置 后作为关节目标/对齐基准
+_DEFAULT_JOINT_OFFSETS_DEG = [0.0] * 7
+JOINT_OFFSETS_A_DEG = _cfg_list("robot", "joint_offsets_a_deg", _DEFAULT_JOINT_OFFSETS_DEG, 7)
+JOINT_OFFSETS_B_DEG = _cfg_list("robot", "joint_offsets_b_deg", _DEFAULT_JOINT_OFFSETS_DEG, 7)
 MAIN_LOOP_PERIOD_SEC = max(0.001, _cfg_float("control", "loop_period_sec", 0.03))
 GATE_STATUS_INTERVAL_SEC = max(0.0, _cfg_float("control", "gate_status_interval_sec", 0.05))
 GATE_PRINT_INTERVAL_SEC = max(0.0, _cfg_float("control", "gate_print_interval_sec", 2.0))
@@ -221,6 +225,11 @@ def wrap_deg(deg):
 def angle_diff_deg(a, b):
     """两角之间的最短路径差值（绝对值），避免 ±180° 折叠造成 360° 误差。"""
     return abs(wrap_deg(a - b))
+
+
+def apply_joint_offsets(angles, offsets):
+    """骨架关节角度逐关节加偏置（度），用于骨架与机械臂关节零位不一致时的修正。"""
+    return [wrap_deg(float(angles[i]) + offsets[i]) for i in range(7)]
 
 
 def max_abs_joint_error(actual, target):
@@ -703,9 +712,20 @@ class EncoderReader:
                 continue
             try:
                 closed_raw = int(config[side]["closed_raw"])
-                open_raw = int(config[side]["open_raw"])
             except (KeyError, ValueError):
                 continue
+            # 张开端点 = 外骨骼张开最大值，即 servo_config 里该 ID 的 zero_offset_raw
+            # （标定工具/“导入骨架原点”写入）。以后只更新张开最大值即可自动匹配。
+            open_raw = self.zero_offset_raw.get(sid)
+            if open_raw is None:
+                try:
+                    open_raw = int(config[side]["open_raw"])
+                except (KeyError, ValueError):
+                    print(
+                        f"[夹爪配置] {side}(ID{sid}) 缺少张开端点："
+                        "servo_config 无 zero_offset_raw 且未配置 open_raw"
+                    )
+                    continue
             if closed_raw == open_raw:
                 continue
             self.gripper_config[side] = {
@@ -969,8 +989,14 @@ class EncoderReader:
                 if not going:
                     # 使用【滤波后】角度下发机械臂本体（按编码器 ID 映射，不依赖帧内顺序）
                     with self.data_mutex:
-                        joint_cmd_1 = [self.filtered_angle.get(sid, 0.0) for sid in self.arm_a_ids]
-                        joint_cmd_2 = [self.filtered_angle.get(sid, 0.0) for sid in self.arm_b_ids]
+                        joint_cmd_1 = apply_joint_offsets(
+                            [self.filtered_angle.get(sid, 0.0) for sid in self.arm_a_ids],
+                            JOINT_OFFSETS_A_DEG,
+                        )
+                        joint_cmd_2 = apply_joint_offsets(
+                            [self.filtered_angle.get(sid, 0.0) for sid in self.arm_b_ids],
+                            JOINT_OFFSETS_B_DEG,
+                        )
                         grip_l_deg = self.filtered_angle.get(self.left_gripper_id, 0.0)
                         grip_r_deg = self.filtered_angle.get(self.right_gripper_id, 0.0)
                     if teleop_interp_a is not None and teleop_interp_b is not None:
@@ -1082,8 +1108,14 @@ def main():
                 max_err_a = 999.0
                 max_err_b = 999.0
                 with reader.data_mutex:
-                    target_A = [reader.filtered_angle.get(sid, 0.0) for sid in reader.arm_a_ids]
-                    target_B = [reader.filtered_angle.get(sid, 0.0) for sid in reader.arm_b_ids]
+                    target_A = apply_joint_offsets(
+                        [reader.filtered_angle.get(sid, 0.0) for sid in reader.arm_a_ids],
+                        JOINT_OFFSETS_A_DEG,
+                    )
+                    target_B = apply_joint_offsets(
+                        [reader.filtered_angle.get(sid, 0.0) for sid in reader.arm_b_ids],
+                        JOINT_OFFSETS_B_DEG,
+                    )
                     filter_ok_a = all(reader.filter_init_flag.get(sid, False) for sid in reader.arm_a_ids)
                     filter_ok_b = all(reader.filter_init_flag.get(sid, False) for sid in reader.arm_b_ids)
 

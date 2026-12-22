@@ -6,10 +6,16 @@
 - 通过串口读取 16 路 STS 舵机编码器的原始值（0~4095）
 - 操作人员把每个关节分别转到机械正限位、负限位，程序逐个记录两端原始值
 - 连续跟踪编码器运动增量，按实际运动路径计算中点，超过 180° 也能正确计算
-- 自动计算原点（正负限位之间的中点），由操作人员在前端逐个确认
-- 标定结果导出为独立的 .ini 文件
+- 按关节额定范围折算原点：对称关节取中点；非对称关节（四轴 A4/B4，
+  额定 -145°~+60°）按额定范围把零点偏移到正确位置
+- 由操作人员在前端逐个确认，标定结果导出为独立的 .ini 文件
 
-重要：servo_config.ini 只读取 [encoder_map] 用于关节命名，本程序
+原点计算：
+    对称关节   zero = 路径中点
+    非对称关节 zero = 路径中点 - direction * (min_deg + max_deg) / 2 / 每格角度
+    额定范围来自内置默认值，可被 teleop_config.ini 的 [joint_range] 覆盖。
+
+重要：servo_config.ini 只读取 [encoder_map] 和各 ID 的 direction，本程序
       不会写入或修改 servo_config.ini。
 
 与摇操程序（gujiayaocao_0817.py）完全独立，可单独运行。
@@ -42,6 +48,7 @@ if getattr(sys, "frozen", False):
 else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SERVO_CONFIG_PATH = os.path.join(SCRIPT_DIR, "servo_config.ini")
+TELEOP_CONFIG_PATH = os.path.join(SCRIPT_DIR, "teleop_config.ini")
 
 ENCODER_RESOLUTION = 4096
 ENCODER_FRAME_COUNT = 16
@@ -64,11 +71,29 @@ DEFAULT_LEFT_GRIPPER_ID = 8
 DEFAULT_ARM_B_IDS = (9, 10, 11, 12, 13, 14, 15)
 DEFAULT_RIGHT_GRIPPER_ID = 16
 
+# 关节空间额定范围（度，min, max）。对称关节不需要配置（原点=中点）；
+# 四轴 A4/B4 机械范围 -145°~+60°，中点不是零点，必须配置。
+# teleop_config.ini 的 [joint_range] 可覆盖这里的默认值。
+DEFAULT_JOINT_RANGES = {
+    "A4": (-145.0, 60.0),
+    "B4": (-145.0, 60.0),
+}
+RANGE_TOL_DEG = 10.0        # 实测行程与额定行程允许的偏差（度）
+
 
 @dataclass
 class JointSpec:
     label: str
     sid: int
+    direction: Optional[int] = None     # 来自 servo_config.ini 的 direction（1/-1）
+    min_deg: Optional[float] = None     # 额定负限位（关节空间）
+    max_deg: Optional[float] = None     # 额定正限位（关节空间）
+
+    @property
+    def rated_travel_deg(self) -> Optional[float]:
+        if self.min_deg is None or self.max_deg is None:
+            return None
+        return self.max_deg - self.min_deg
 
 
 @dataclass
@@ -80,6 +105,11 @@ class JointCalibration:
     neg_path: Optional[float] = None   # 记录负限位时的累计路径（展开值）
     origin: Optional[float] = None
     travel: Optional[int] = None
+    travel_deg: Optional[float] = None        # 负限位→正限位的有符号关节行程，应为正
+    rated_travel_deg: Optional[float] = None  # 额定行程（未配置范围时为 None）
+    direction_used: int = 1                   # 计算/显示实际使用的方向
+    direction_inferred: Optional[int] = None  # 按记录推断出的方向
+    direction_mismatch: bool = False          # 配置方向与记录矛盾（正负限位记反）
     confirmed: bool = False
 
     @property
@@ -89,6 +119,12 @@ class JointCalibration:
     @property
     def label(self) -> str:
         return self.spec.label
+
+    @property
+    def rated_travel_error_deg(self) -> Optional[float]:
+        if self.travel_deg is None or self.rated_travel_deg is None:
+            return None
+        return self.travel_deg - self.rated_travel_deg
 
 
 # ===================== 纯函数 =====================
@@ -110,12 +146,52 @@ def _parse_id(text, fallback):
         return fallback
 
 
+def _parse_range(text) -> Optional[tuple]:
+    """解析 'min,max'（度，关节空间）；格式无效返回 None。"""
+    parts = str(text).replace("，", ",").split(",")
+    try:
+        lo, hi = (float(part.strip()) for part in parts)
+    except (TypeError, ValueError):
+        return None
+    if not (-180.0 <= lo < hi <= 180.0):
+        return None
+    return lo, hi
+
+
+def load_joint_ranges() -> Dict[str, tuple]:
+    """读取 teleop_config.ini 的 [joint_range]：键为关节名或编码器 ID，值为 'min,max'。"""
+    ranges: Dict[str, tuple] = {}
+    if not os.path.isfile(TELEOP_CONFIG_PATH):
+        return ranges
+    config = configparser.ConfigParser()
+    config.optionxform = str      # 保留 A4 / B4 的大小写
+    try:
+        config.read(TELEOP_CONFIG_PATH, encoding="utf-8")
+    except Exception as exc:
+        print(f"[配置] joint_range 读取失败，使用内置范围: {exc}")
+        return ranges
+    if not config.has_section("joint_range"):
+        return ranges
+    for key, value in config["joint_range"].items():
+        parsed = _parse_range(value)
+        if parsed is None:
+            print(f"[配置] joint_range 中 {key}={value!r} 无效，已忽略")
+            continue
+        ranges[str(key).strip().upper()] = parsed
+    return ranges
+
+
 def load_joint_specs() -> List[JointSpec]:
-    """读取 servo_config.ini 的 [encoder_map]；文件不存在或格式不对时用默认映射。"""
+    """读取 servo_config.ini 的 [encoder_map]/direction 和关节额定范围。
+
+    servo_config.ini 缺失或格式不对时用默认映射；额定范围 = 内置默认值，
+    再被 teleop_config.ini 的 [joint_range] 覆盖。
+    """
     arm_a = list(DEFAULT_ARM_A_IDS)
     arm_b = list(DEFAULT_ARM_B_IDS)
     left_gripper = DEFAULT_LEFT_GRIPPER_ID
     right_gripper = DEFAULT_RIGHT_GRIPPER_ID
+    directions: Dict[int, int] = {}
 
     if os.path.isfile(SERVO_CONFIG_PATH):
         config = configparser.ConfigParser()
@@ -130,11 +206,35 @@ def load_joint_specs() -> List[JointSpec]:
                 arm_b = _parse_id_list(mapping.get("arm_b", ""), DEFAULT_ARM_B_IDS, 7)
                 left_gripper = _parse_id(mapping.get("left_gripper", ""), DEFAULT_LEFT_GRIPPER_ID)
                 right_gripper = _parse_id(mapping.get("right_gripper", ""), DEFAULT_RIGHT_GRIPPER_ID)
+            for section in config.sections():
+                try:
+                    sid = int(section)
+                except ValueError:
+                    continue
+                try:
+                    value = int(str(config[section]["direction"]).strip())
+                except (KeyError, ValueError):
+                    continue
+                if value in (1, -1):
+                    directions[sid] = value
 
-    specs = [JointSpec(f"A{i + 1}", sid) for i, sid in enumerate(arm_a)]
-    specs.append(JointSpec("左夹爪", left_gripper))
-    specs.extend(JointSpec(f"B{i + 1}", sid) for i, sid in enumerate(arm_b))
-    specs.append(JointSpec("右夹爪", right_gripper))
+    ranges = dict(DEFAULT_JOINT_RANGES)
+    ranges.update(load_joint_ranges())
+
+    joints = [(f"A{i + 1}", sid) for i, sid in enumerate(arm_a)]
+    joints.append(("左夹爪", left_gripper))
+    joints.extend((f"B{i + 1}", sid) for i, sid in enumerate(arm_b))
+    joints.append(("右夹爪", right_gripper))
+
+    specs = []
+    for label, sid in joints:
+        spec = JointSpec(label, sid, directions.get(sid))
+        rng = ranges.get(label.upper())
+        if rng is None:
+            rng = ranges.get(str(sid).upper())
+        if rng is not None:
+            spec.min_deg, spec.max_deg = rng
+        specs.append(spec)
     return specs
 
 
@@ -154,10 +254,10 @@ def counts_to_deg(counts: float) -> float:
     return counts * 360.0 / ENCODER_RESOLUTION
 
 
-def relative_deg(counts: float, origin: float) -> float:
-    """相对原点的角度，归一化到 [-180, 180)。"""
-    offset = (counts - origin + ENCODER_RESOLUTION / 2.0) % ENCODER_RESOLUTION - ENCODER_RESOLUTION / 2.0
-    return counts_to_deg(offset)
+def joint_deg(raw: float, origin: float, direction: int) -> float:
+    """原始值相对标定原点的关节角度（度，已按 direction 换算），归一化到 [-180, 180)。"""
+    offset = (raw - origin + ENCODER_RESOLUTION / 2.0) % ENCODER_RESOLUTION - ENCODER_RESOLUTION / 2.0
+    return counts_to_deg(offset) * direction
 
 
 def unwrap_delta(new_raw: int, last_raw: int) -> int:
@@ -325,13 +425,14 @@ class CalibrationApp(tk.Tk):
         self.connect_button.pack(side=tk.LEFT, padx=(16, 4))
         self.disconnect_button = ttk.Button(top, text="断开", command=self._disconnect, state=tk.DISABLED)
         self.disconnect_button.pack(side=tk.LEFT)
+        ttk.Button(top, text="重读配置", command=self._reload_config).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Label(top, textvariable=self.status_var, padding=(16, 0, 0, 0)).pack(side=tk.LEFT)
 
         info = ttk.Frame(self, padding=(12, 0, 12, 4))
         info.pack(fill=tk.X)
         ttk.Label(
             info,
-            text=f"servo_config.ini 只读使用（关节命名）：{SERVO_CONFIG_PATH}",
+            text=f"servo_config.ini 只读使用（关节命名/direction）：{SERVO_CONFIG_PATH}",
             foreground="#68717d",
         ).pack(side=tk.LEFT)
 
@@ -339,7 +440,8 @@ class CalibrationApp(tk.Tk):
         hint.pack(fill=tk.X)
         ttk.Label(
             hint,
-            text="记录时请让关节从一个限位连续移动到另一个限位；记录后限位角度以标定原点为零点显示（支持超过 180°）。",
+            text="记录时请让关节从一个限位连续移动到另一个限位；非对称关节（四轴 -145°~+60°）"
+                 "按额定范围计算原点，记录后限位显示为关节空间角度（支持超过 180°）。",
             foreground="#68717d",
         ).pack(side=tk.LEFT)
 
@@ -370,7 +472,8 @@ class CalibrationApp(tk.Tk):
             ui["neg"] = tk.StringVar(value="--")
             ttk.Label(table, textvariable=ui["neg"]).grid(row=row, column=5, sticky="w", padx=6, pady=3)
             ui["origin"] = tk.StringVar(value="--")
-            ttk.Label(table, textvariable=ui["origin"]).grid(row=row, column=6, sticky="w", padx=6, pady=3)
+            ui["origin_label"] = ttk.Label(table, textvariable=ui["origin"])
+            ui["origin_label"].grid(row=row, column=6, sticky="w", padx=6, pady=3)
 
             actions = ttk.Frame(table)
             actions.grid(row=row, column=7, sticky="w", padx=6, pady=3)
@@ -409,6 +512,23 @@ class CalibrationApp(tk.Tk):
         if not current and ports:
             self.port_var.set(ports[0])
 
+    def _reload_config(self):
+        """重新读取 servo_config.ini / teleop_config.ini，并按新配置重算已记录的原点。"""
+        specs = load_joint_specs()
+        if [(s.label, s.sid) for s in specs] != [(j.spec.label, j.spec.sid) for j in self.joints]:
+            messagebox.showwarning(
+                "编码器映射已变化",
+                "编码器 ID 映射与启动时不同，请重启标定程序。",
+                parent=self,
+            )
+            return
+        for index, (joint, spec) in enumerate(zip(self.joints, specs)):
+            joint.spec = spec
+            self._recompute(joint)
+            self._refresh_row(index)
+        self._update_summary()
+        self.status_var.set("已重读配置（direction / 关节范围）")
+
     def _connect(self):
         if self.bus.connected:
             return
@@ -441,7 +561,7 @@ class CalibrationApp(tk.Tk):
                 # 重新连接后累计路径会重新开始，未确认的旧记录作废
                 joint.pos_limit = joint.neg_limit = None
                 joint.pos_path = joint.neg_path = None
-                joint.origin = joint.travel = None
+                self._recompute(joint)
         self.reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self.reader_thread.start()
         self.status_var.set(f"已连接 {port} @ {baud}")
@@ -589,7 +709,20 @@ class CalibrationApp(tk.Tk):
             joint.neg_path = path_value
         self._recompute(joint)
         if joint.travel is not None:
-            if joint.travel < MIN_TRAVEL_COUNTS:
+            if (
+                joint.rated_travel_deg is not None
+                and joint.direction_mismatch
+            ):
+                messagebox.showwarning(
+                    "方向与记录顺序不一致",
+                    f"{joint.label}：正/负限位的记录顺序与 servo_config.ini 中 "
+                    f"direction={joint.spec.direction} 不一致。\n"
+                    "原点按 direction 计算、不受记录顺序影响；但如果正限位确实"
+                    "在关节正方向，则 direction 可能配反了（四轴原点会偏约 85°）。\n"
+                    "请核对后再确认。",
+                    parent=self,
+                )
+            elif joint.travel < MIN_TRAVEL_COUNTS:
                 messagebox.showwarning(
                     "行程过小",
                     f"{joint.label} 的正负限位几乎相同"
@@ -603,28 +736,100 @@ class CalibrationApp(tk.Tk):
                     f"（{counts_to_deg(joint.travel):.1f}°），请检查是否绕圈或记录有误。",
                     parent=self,
                 )
+            elif (
+                joint.rated_travel_error_deg is not None
+                and abs(joint.rated_travel_error_deg) > RANGE_TOL_DEG
+            ):
+                messagebox.showwarning(
+                    "行程与额定范围不符",
+                    f"{joint.label} 实测行程 {joint.travel_deg:.1f}°，"
+                    f"额定范围 {joint.spec.min_deg:.0f}°~{joint.spec.max_deg:+.0f}°"
+                    f"（{joint.rated_travel_deg:.0f}°）。\n"
+                    "请确认正、负限位都确实转到了机械限位。",
+                    parent=self,
+                )
+            if joint.spec.direction not in (1, -1) and joint.rated_travel_deg is not None:
+                messagebox.showwarning(
+                    "direction 未配置",
+                    f"servo_config.ini 未找到 ID{joint.sid} 的 direction，"
+                    f"已按本次记录推断为 {joint.direction_inferred}。\n"
+                    "合并零点时请一并把 direction 设为该值。",
+                    parent=self,
+                )
         self._refresh_row(index)
         self._update_summary()
 
     @staticmethod
     def _recompute(joint: JointCalibration):
-        """按实际运动路径计算中点（展开后的累计值），可正确处理大于 180° 的行程。"""
-        if joint.pos_path is not None and joint.neg_path is not None:
-            joint.travel = int(round(abs(joint.neg_path - joint.pos_path)))
-            joint.origin = ((joint.pos_path + joint.neg_path) / 2.0) % ENCODER_RESOLUTION
-        else:
+        """按实际运动路径和关节额定范围计算原点。
+
+        - 路径中点用展开后的累计值，可正确处理 >180° 的行程；
+        - 对称关节（未配置范围）：原点 = 中点；
+        - 非对称关节（如四轴 -145°~+60°）：把零点从中点偏移额定范围中点，
+          使正/负限位分别落在 max_deg / min_deg；
+        - 同时用 direction 校验记录的正负限位是否记反。
+        """
+        spec = joint.spec
+        joint.rated_travel_deg = spec.rated_travel_deg
+        joint.direction_inferred = None
+        joint.direction_mismatch = False
+
+        if joint.pos_path is None or joint.neg_path is None:
             joint.origin = None
             joint.travel = None
+            joint.travel_deg = None
+            joint.direction_used = spec.direction if spec.direction in (1, -1) else 1
+            return
+
+        scale = 360.0 / ENCODER_RESOLUTION
+        delta_counts = joint.pos_path - joint.neg_path      # 负限位 → 正限位的编码器增量
+        inferred = 1 if delta_counts > 0 else -1
+        direction = spec.direction if spec.direction in (1, -1) else inferred
+        joint.direction_used = direction
+        joint.direction_inferred = inferred
+        joint.direction_mismatch = spec.direction in (1, -1) and direction != inferred
+        joint.travel_deg = direction * delta_counts * scale  # 负限位→正限位，应为正
+        joint.travel = int(round(abs(delta_counts)))
+
+        mid_path = (joint.pos_path + joint.neg_path) / 2.0
+        if spec.min_deg is not None and spec.max_deg is not None:
+            mid_deg = (spec.min_deg + spec.max_deg) / 2.0
+            joint.origin = (mid_path - direction * mid_deg / scale) % ENCODER_RESOLUTION
+        else:
+            joint.origin = mid_path % ENCODER_RESOLUTION
 
     def _toggle_confirm(self, index: int):
         joint = self.joints[index]
-        if not joint.confirmed and joint.origin is None:
-            messagebox.showwarning(
-                "无法确认",
-                f"请先记录 {joint.label} 的正限位和负限位。",
-                parent=self,
-            )
-            return
+        if not joint.confirmed:
+            if joint.origin is None:
+                messagebox.showwarning(
+                    "无法确认",
+                    f"请先记录 {joint.label} 的正限位和负限位。",
+                    parent=self,
+                )
+                return
+            if joint.direction_mismatch:
+                messagebox.showerror(
+                    "正负限位与方向不符",
+                    f"{joint.label}：按记录推断 direction 应为 "
+                    f"{joint.direction_inferred}，但 servo_config.ini 中为 "
+                    f"{joint.spec.direction}。\n"
+                    "请检查是否把正/负限位记反，或先修正该编码器的 direction。",
+                    parent=self,
+                )
+                return
+            if (
+                joint.rated_travel_error_deg is not None
+                and abs(joint.rated_travel_error_deg) > RANGE_TOL_DEG
+            ):
+                if not messagebox.askyesno(
+                    "行程与额定范围不符",
+                    f"{joint.label} 实测行程 {joint.travel_deg:.1f}°，"
+                    f"额定 {joint.rated_travel_deg:.0f}°。\n"
+                    "两端是否都确实转到了机械限位？仍要确认吗？",
+                    parent=self,
+                ):
+                    return
         joint.confirmed = not joint.confirmed
         self._refresh_row(index)
         self._update_summary()
@@ -637,9 +842,8 @@ class CalibrationApp(tk.Tk):
             joint.neg_limit = None
             joint.pos_path = None
             joint.neg_path = None
-            joint.origin = None
-            joint.travel = None
             joint.confirmed = False
+            self._recompute(joint)
         self._refresh_all_rows()
         self._update_summary()
 
@@ -647,14 +851,23 @@ class CalibrationApp(tk.Tk):
     def _refresh_row(self, index: int):
         joint = self.joints[index]
         ui = self.row_ui[index]
-        # 原点已知后按“相对原点的角度”显示，便于和额定关节范围对照
+        # 原点已知后按关节空间角度显示（套用 direction），便于和额定范围对照
         if joint.origin is None:
             fmt_limit = lambda value: "--" if value is None else f"{counts_to_deg(value):.1f}°"
         else:
-            fmt_limit = lambda value: "--" if value is None else f"{relative_deg(value, joint.origin):+.1f}°"
+            direction = joint.direction_used
+            fmt_limit = lambda value: (
+                "--" if value is None else f"{joint_deg(value, joint.origin, direction):+.1f}°"
+            )
         ui["pos"].set(fmt_limit(joint.pos_limit))
         ui["neg"].set(fmt_limit(joint.neg_limit))
         ui["origin"].set("--" if joint.origin is None else f"{joint.origin:.0f}")
+
+        abnormal = joint.direction_mismatch or (
+            joint.rated_travel_error_deg is not None
+            and abs(joint.rated_travel_error_deg) > RANGE_TOL_DEG
+        )
+        ui["origin_label"].configure(foreground="#c0392b" if abnormal else "#20252d")
 
         button_pos, button_neg, button_confirm = ui["buttons"]
         can_record = self.bus.connected and not joint.confirmed
@@ -742,19 +955,30 @@ class CalibrationApp(tk.Tk):
             "# 骨架舵机原点标定结果",
             f"# 生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}",
             "# zero_offset_raw 为编码器原始值（0~4095）",
+            "# 角度为关节空间角度（已按 direction 换算），限位应落在关节额定范围内",
             "# 注意: 本文件不是 servo_config.ini，请人工核对后再合并",
             "",
         ]
         for joint in confirmed:
             origin_int = int(round(joint.origin)) % ENCODER_RESOLUTION
+            direction = joint.direction_used
+            pos_disp = joint_deg(joint.pos_limit, joint.origin, direction)
+            neg_disp = joint_deg(joint.neg_limit, joint.origin, direction)
+            pos_raw = int(round(joint.pos_limit)) % ENCODER_RESOLUTION
+            neg_raw = int(round(joint.neg_limit)) % ENCODER_RESOLUTION
+            extra = ""
+            if joint.rated_travel_deg is not None:
+                extra = (
+                    f" 额定范围={joint.spec.min_deg:.0f}~{joint.spec.max_deg:+.0f}°"
+                    f" 实测行程={joint.travel_deg:.1f}°"
+                )
             lines.append(f"[{joint.sid}]")
             lines.append(f"zero_offset_raw = {origin_int}")
-            pos_rel = relative_deg(joint.pos_limit, joint.origin)
-            neg_rel = relative_deg(joint.neg_limit, joint.origin)
             lines.append(
                 f"# 关节={joint.label} "
-                f"正限位={joint.pos_limit:.0f}({pos_rel:+.1f}°) "
-                f"负限位={joint.neg_limit:.0f}({neg_rel:+.1f}°)"
+                f"正限位={pos_raw}({pos_disp:+.1f}°) "
+                f"负限位={neg_raw}({neg_disp:+.1f}°) "
+                f"direction={direction}{extra}"
             )
             lines.append("")
 
